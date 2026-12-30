@@ -80,6 +80,33 @@ def fixture(profile="forward"):
 
 
 class ReadyValidationTests(unittest.TestCase):
+    def test_rc_forward_is_an_explicit_independent_profile(self):
+        profile = "rc-forward"
+        self.assertEqual(set(ready.root_files(profile)),
+                         set(ready.root_files("forward")) | {"remote-control.js"})
+        self.assertNotIn("remote-control.js", ready.root_files("rollback"))
+        self.assertEqual(ready.PROFILES[profile], ready.PROFILES["forward"])
+        raw, receipt, expected, _ = fixture(profile)
+        receipt["applicationBaseline"] = ready.RC_BASELINE
+        ready.validate_zip(raw, receipt, expected)
+        receipt["applicationBaseline"] = ready.APPLICATION_BASELINE
+        with self.assertRaisesRegex(ready.ReadyValidationError, "baseline"):
+            ready.validate_zip(raw, receipt, expected)
+
+    def test_rc_only_pins_the_two_changed_files(self):
+        options = SimpleNamespace(profile="rc-forward", commit="c" * 40)
+        def fake_git(arguments, _):
+            if arguments[0] == "rev-parse":
+                return options.commit.encode()
+            revision, path = arguments[1].split(":")
+            baseline = ready.RC_BASELINE if path in (
+                "server/index.js", "server/remote-control.js") else ready.APPLICATION_BASELINE
+            self.assertIn(revision, (options.commit, baseline))
+            return b"changed" if path == "server/remote-control.js" and revision == options.commit else b"same"
+        with patch.object(producer, "git", fake_git), self.assertRaisesRegex(
+                ready.ReadyValidationError, "Application payload changed.*remote-control.js"):
+            producer.source_payload(options)
+
     def test_actual_deflate_expansion_cannot_hide_behind_declared_size(self):
         _, receipt, expected, entries = fixture()
         name = "node_modules/fixture/expanded.txt"
@@ -361,6 +388,9 @@ class ReleaseContractTests(unittest.TestCase):
                  "flags": {key: "false" for key in ready.BUILD_FLAGS},
                  "bootstrapQualified": True, "replacementQualified": True}
         ready.require_ready_stage(state, "forward")
+        ready.require_ready_stage(state, "rc-forward")
+        with self.assertRaises(ready.ReadyValidationError):
+            ready.require_ready_stage({**state, "runtime": "NODE|20-lts"}, "rc-forward")
         for change in ({"state": "Running"}, {"runtime": "NODE|20-lts"},
                        {"bootstrapQualified": False}, {"replacementQualified": False},
                        {"flags": {key: "true" for key in ready.BUILD_FLAGS}}):

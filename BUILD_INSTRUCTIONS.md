@@ -140,7 +140,16 @@ files and licenses are retained. Only npm-generated contained `.bin` symlinks ar
 excluded and inventoried; their published targets remain. Other links fail
 closed rather than relying on unproven Azure ZIP link behavior. `[CUSTOM]`
 
-The separate validator accepts only explicit forward/original-rollback profiles.
+For **remote control**, use `--profile rc-forward` on **both** commands above,
+with the full final candidate SHA and a new `rc-forward.zip` and matching
+`.receipt.json`. Retain Git history including `bb0a6d86effd3aa8a209c84173a8f39cc350b38b`
+(the two RC runtime files) and `aa201067df114b2f84d5b99aeee9d02fce4f06ff`
+(every other forward file). The former is a candidate pin, not release approval.
+Any runtime edit requires a new explicit pin and verification, not an override.
+Historical `forward` and `rollback` do not include RC. Never use the repository's
+historical `server-deploy.zip` or a desktop development restore as the payload.
+
+The separate validator accepts only explicit `forward`, `rc-forward` and `rollback` profiles.
 The existing JavaScript source-only validator still rejects `node_modules`.
 Validation measures the full actual ZIP stream through DEFLATE EOS and CRC,
 not declared sizes alone; local/central header contradictions are rejected before
@@ -174,6 +183,51 @@ npm start
 The process can run with Firebase/Blob/TURN integrations unavailable, but the
 affected features will be absent or return explicit configuration failures.
 Never insert real secrets into commands, screenshots, logs, or committed files.
+
+## Windows remote control
+
+Use the Rust MSVC toolchain and Visual Studio C++ build tools with a Windows SDK.
+From an x64 Native Tools prompt, with Node 24 and the server development restore
+above available for the loopback interoperability test:
+
+```cmd
+cd remote-control
+cargo test --locked -- --include-ignored
+cargo build --locked --release
+cargo run --locked
+```
+
+For local UAT, start the **candidate** server separately (`cd server`, set
+`HOST=127.0.0.1`, then `npm start`). In **both** desktop windows replace the
+Azure default with `http://127.0.0.1:3000` before sharing or connecting.
+Non-loopback servers require a trusted HTTPS origin. No Firebase account is
+required; UUID labels do not authenticate identity. Use non-sensitive test data.
+
+1. Share the nine-digit code privately. Compare the eight-character request ID
+   over a trusted channel. Deny once and verify no screen or audio starts.
+2. Generate a new code. Approve only the expected viewer for screen and system
+   audio. Check the host sharing indicator, test input denial and grant, then
+   revoke during a drag. Stop with **Esc** in the host window, or hold
+   **Ctrl+Alt+F10** on the Windows host even when the app is minimized.
+   Reconnects must start fresh. Test a harmless nonempty file up to 4 MiB.
+   Only one file awaits approval; additional arrivals are discarded until
+   resolved. Save to a new path after the host confirms control is off. An
+   oversized local selection should show an error without ending the session.
+3. Both peers must be built from this candidate. Older v1.1.0 binaries lack
+   protocol-v2 consent and are intentionally incompatible. Check the source SHA,
+   not just the Cargo version. `/api/turn` returns `urls`, `username` and
+   `credential`. The locked Rust ICE implementation supports only `turn:` over
+   UDP, not TURN/TCP or `turns:`. Unsupported-only relay lists report an error.
+   STUN-only fallback when credentials are unavailable does **not** verify relay
+   reachability. Test the UDP relay separately on an authorized network.
+
+**Network privacy:** after approval, even with a loopback signaling server, both
+desktops use Google's external `stun.l.google.com:19302` for ICE discovery.
+Google can see source IP, port and request timing. ICE may expose network
+addresses to the peer; TURN operators see connection metadata and relay
+encrypted traffic. The sharing indicator covers the screen and system audio;
+viewer mute affects playback only. The automated two-peer test uses local
+synthetic data and no external ICE servers.
 
 ## Android
 
@@ -213,6 +267,50 @@ bash ./gradlew lint
 The reviewed source currently reports 3 errors and 58 warnings, recorded in
 [docs/validation-status.md](docs/validation-status.md). No lint baseline is
 retained in the repository.
+
+## Windows desktop remote control
+
+From `remote-control`, with the existing Rust/MSVC x64 toolchain:
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc clipboard
+cargo test --locked
+cargo build --locked --release
+.\target\release\m2-remote-control.exe
+```
+
+The last two commands use the installed host target; verify `rustc -vV` reports
+`x86_64-pc-windows-msvc`. To cross-target explicitly, use
+`cargo build --locked --release --target x86_64-pc-windows-msvc` and the matching
+`target\x86_64-pc-windows-msvc\release` output instead.
+
+The Windows SDK resource compiler embeds `remote-control/assets/eclipse.ico`
+in the executable. The window and WiX installed-app entry use the same icon;
+shortcuts inherit it from the executable. No separate icon file is needed at runtime.
+
+Clipboard tests use synthetic adapters and local two-peer WebRTC transport:
+they do not read/write the desktop clipboard, inject OS input or start capture.
+
+For interactive Windows verification, run matching builds on two PCs with
+disposable files. After approval, copy a mixed selection with nested and empty
+folders, a Unicode filename and an empty file. Paste into a new Explorer folder
+on the other PC. Repeat in reverse using the context menu. Check contents,
+the 100 MiB aggregate boundary, cancellation on either PC, and a fresh copy
+after reconnect. The separate toolbar transfer still requires host approval.
+The release GUI is for manual UAT on two PCs, not an automated OS test.
+
+With Node 24 on `PATH` and the existing server development dependencies restored,
+`cargo test --locked -- --include-ignored` also runs the local Socket.IO/RC v2
+interoperability regression.
+
+If a running client locks the normal release executable, leave it untouched and
+build separately:
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'target\clipboard-build'
+cargo build --locked --release
+.\target\clipboard-build\release\m2-remote-control.exe
+```
 
 ## Validation order
 

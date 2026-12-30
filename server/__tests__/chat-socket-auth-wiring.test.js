@@ -177,6 +177,23 @@ describe("integrated telemetry amendment over actual Socket.IO", () => {
 });
 
 describe("index.js private authentication wiring over Socket.IO", () => {
+  it("pairs RC sockets without granting private chat access", async () => {
+    const host = await connect(), viewer = await connect();
+    host.send("rc_register", { version: 2, userId: crypto.randomUUID() });
+    await vi.waitFor(() => expect(host.hasEvent("rc_registered")).toBe(true));
+    const { code } = host.packets.find(([name]) => name === "rc_registered")[1];
+    viewer.send("rc_connect", { version: 2, userId: crypto.randomUUID(), code });
+    await vi.waitFor(() => expect(host.hasEvent("rc_request")).toBe(true));
+    const { requestId } = host.packets.find(([name]) => name === "rc_request")[1];
+    host.send("rc_decide", { requestId, allow: true });
+    await vi.waitFor(() => expect(viewer.hasEvent("rc_peer_joined")).toBe(true));
+    expect(viewer.socket._chatUid).toBeUndefined();
+    expect(host.socket._chatUid).toBeUndefined();
+    expect(state.verifyIdToken).not.toHaveBeenCalled();
+    viewer.transport.close();
+    await vi.waitFor(() => expect(host.hasEvent("rc_peer_left")).toBe(true));
+  });
+
   it("allows guest connection and ordinary room join without Firebase login", async () => {
     const client = await connect();
     client.send("join_room", { roomId: "auth-test-guest", userId: "guest", displayName: "Guest" });

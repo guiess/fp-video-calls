@@ -8,6 +8,7 @@ const REQUIRED_FILES = [
   "package.json",
   "package-lock.json",
   "index.js",
+  "remote-control.js",
   "auth-middleware.js",
   "chat-socket-auth.js",
   "call-authorization.js",

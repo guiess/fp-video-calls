@@ -16,9 +16,13 @@ from pathlib import Path
 LIMITS = {"compressed": 500 * 1024**2, "expanded": 1024**3,
           "entries": 20_000, "depth": 20}
 APPLICATION_BASELINE = "aa201067df114b2f84d5b99aeee9d02fce4f06ff"
+RC_BASELINE = "bb0a6d86effd3aa8a209c84173a8f39cc350b38b"
+RC_FILES = ("index.js", "remote-control.js")
 ROLLBACK_BASELINE = "b8b0c7bc5157f1f6676cc8ce165486d14067102c"
+FORWARD_RUNTIME = {"node": "24.22.2", "abi": "137", "sharp": "0.35.5", "vips": "8.18.7"}
 PROFILES = {
-    "forward": {"node": "24.22.2", "abi": "137", "sharp": "0.35.5", "vips": "8.18.7"},
+    "forward": FORWARD_RUNTIME,
+    "rc-forward": FORWARD_RUNTIME,
     "rollback": {"node": "20.20.2", "abi": "115", "sharp": "0.33.5", "vips": "8.15.3"},
 }
 BASE_FILES = (
@@ -52,10 +56,22 @@ def sha256(content):
     return hashlib.sha256(content).hexdigest()
 
 
+def application_baseline(profile, name=None):
+    """Return the pinned receipt baseline or the immutable reference for a specific file."""
+    require(profile in PROFILES, "Unknown ready validation profile")
+    if profile == "rollback":
+        return ROLLBACK_BASELINE
+    if profile == "rc-forward" and (name is None or name in RC_FILES):
+        return RC_BASELINE
+    return APPLICATION_BASELINE
+
+
 def root_files(profile):
     """Return the exact committed root contract for a named, explicit profile."""
     require(profile in PROFILES, "Unknown ready validation profile")
-    extra = (".nvmrc", "attachment-registry.js") if profile == "forward" else ()
+    extra = (".nvmrc", "attachment-registry.js") if profile != "rollback" else ()
+    if profile == "rc-forward":
+        extra += ("remote-control.js",)
     return tuple(sorted(BASE_FILES + extra))
 
 
@@ -79,6 +95,8 @@ def validate_receipt(receipt):
             receipt["schema"] == 1, "Invalid receipt schema")
     profile = receipt.get("profile")
     require(isinstance(profile, str) and profile in PROFILES, "Invalid receipt profile")
+    if profile == "rc-forward":
+        require(receipt.get("applicationBaseline") == RC_BASELINE, "Wrong RC application baseline")
     for field in ("sourceCommit", "sourceTree", "zipSha256"):
         size = 64 if field == "zipSha256" else 40
         require(isinstance(receipt.get(field), str) and
@@ -407,7 +425,7 @@ def require_runtime_success(status, deployment):
 def require_ready_stage(state, profile):
     """Reject readiness decisions lacking stopped matched-runtime evidence."""
     require(profile in PROFILES and isinstance(state, dict), "Unknown ready stage")
-    runtime = "NODE|24-lts" if profile == "forward" else "NODE|20-lts"
+    runtime = "NODE|20-lts" if profile == "rollback" else "NODE|24-lts"
     require(state.get("state") == "Stopped" and state.get("runtime") == runtime,
             "Ready staging requires the stopped matched runtime")
     require(state.get("flags") == {key: "false" for key in BUILD_FLAGS},

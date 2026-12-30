@@ -71,7 +71,7 @@ def main():
     parser.add_argument("--repo", required=True)
     parser.add_argument("--git", default="git")
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--profile", choices=("forward", "rollback"), required=True)
+    parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument("--zip", required=True)
     parser.add_argument("--receipt", required=True)
     options = parser.parse_args()

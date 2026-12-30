@@ -257,8 +257,8 @@ occurs after packaging.
 **Approved preparation, not deployment:** the ready contract packages the
 reviewed application plus freshly locked Linux production dependencies. It
 bypasses the failed Oryx SDK acquisition; it does not repair it or claim a cloud
-Oryx build. The last verified live service remains the original Node 20 source.
-All application/package/lock/pin bytes must equal reviewed `aa201067` (original
+Oryx build. See the dated rollout evidence above for the historical live state.
+Historical forward application/package/lock/pin bytes must equal `aa201067` (original
 rollback profile equals `b8b0c7b`). Packaging/documentation commits change Git
 count, so final Android provenance must be rebuilt from the exact clean SHA.
 
@@ -271,6 +271,27 @@ restored Node20 production dependencies. Neither contains a Node executable,
 custom serving runtime, evidence manifest, app tests, dev dependencies, private
 configuration, data or caches. Preserve published dependency licenses/payloads;
 do not blindly delete vendor fixtures or archives. `[CUSTOM]`
+
+**RC candidate (not evidence of deployment):** use `rc-forward` for production
+and independent validation, never the historical ZIP. Its 21-file root compares
+`index.js` and `remote-control.js` with `bb0a6d86effd3aa8a209c84173a8f39cc350b38b`
+and all remaining files with `aa201067`. The receipt records the RC pin as
+`applicationBaseline` and the actual candidate as `sourceCommit`. Preserve both
+pins in Git history. No profile changes the Linux x64/glibc native, inventory,
+receipt or worker qualification gates. Require the same Node 24.22.2 producer
+and separately verify the Azure worker (previously 24.22.3, ABI 137). Prepare
+the current non-RC Node 24 `forward` recovery artifact independently; the
+original Node 20 `rollback` profile remains a distinct recovery path.
+
+RC state is process-local: use one signaling process. Restart or deploy ends
+pairings. Protocol v2 accepts one viewer, expires unused codes after five
+minutes, pending requests after one minute and approved sessions after one
+hour. Only the host socket can approve the matching request; approval for
+keyboard/mouse input is separate and local. No new Firebase privileges or
+settings. Verify matching clients, denial, disconnect, revocation, chat isolation
+and direct **and** TURN-relayed paths in authorized UAT. Never record codes,
+UUIDs, SDP, ICE, desktop data or credentials in evidence. See
+[Windows UAT](../BUILD_INSTRUCTIONS.md#windows-remote-control).
 
 **Preparation must establish, not assume:**
 
