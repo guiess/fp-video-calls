@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 mod capture;
 mod codec;
 mod display;

@@ -211,6 +211,36 @@ cd ../mobile-kotlin && bash ./gradlew test assembleDebug
 Deployment and operational guidance is maintained in
 [docs/azure-deploy.md](docs/azure-deploy.md).
 
+## Desktop remote-control clipboard
+
+After the existing host-approved connection, **new text copies are shared
+automatically in both directions**. The approval/connect screens disclose this;
+there is no extra opt-in or permission prompt. The connected **Clipboard**
+status and **Turn clipboard off/on** buttons are available on either PC.
+Turning it off on either side stops both directions; re-enable starts a fresh
+baseline without replay. Connecting, disabling and disconnecting do not export,
+overwrite or erase existing clipboard text.
+
+Keyboard/mouse control still requires its **separate host approval**. While
+controlling the remote desktop, Ctrl+C/Ctrl+X copy/cut remotely; Ctrl+V writes
+the supplied text successfully before remote Paste is injected. No Paste is
+injected if that write fails or control is revoked. With sharing explicitly
+off, remote Paste uses the remote PC's own clipboard.
+
+Only text (including Unicode and multiple lines) up to **16 KiB UTF-8** is
+shared; serialized clipboard packets are capped at **128 KiB** before parsing.
+Oversized/busy/unavailable operations show nonfatal notices, not truncation.
+Clipboard content is not logged or previewed. Nontext formats are not shared;
+files still use the **📁** transfer flow, the existing **4 MiB** limit and
+host Allow/save approval (`transfer.bin` default).
+
+Use matching new Windows clients on both PCs. The optional clipboard channel
+does not change server signaling v2 or the core control/media channels; an
+older client shows clipboard unavailable. Polling coalesces copies made within
+100 ms and clipboard changes while busy; it is not a clipboard-history service.
+Simultaneous copies are ordered per sender, with the last eligible processed
+update winning, not a global cross-PC ordering guarantee.
+
 ## Ownership and maintenance
 
 I primarily owned product direction and architecture. AI tools assisted implementation, tests, and documentation under my direction and review.

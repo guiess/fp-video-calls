@@ -16,6 +16,9 @@ use webrtc::peer_connection::RTCPeerConnection;
 pub enum PeerEvent {
     LocalSignal { signal: serde_json::Value },
     ControlMessage { data: String },
+    ClipboardMessage { data: String },
+    ClipboardNotice(&'static str),
+    ClipboardClosed,
     FileMessage { data: Vec<u8> },
     ScreenData { data: Vec<u8> },
     AudioData { data: Vec<u8> },
@@ -43,6 +46,7 @@ pub struct PeerManager {
     screen_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     file_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     audio_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    clipboard_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     is_host: bool,
 }
 
@@ -106,6 +110,7 @@ impl PeerManager {
             Arc::new(std::sync::Mutex::new(None));
         let audio_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let clipboard_dc = Arc::new(std::sync::Mutex::new(None));
 
         // Handle incoming DataChannels (viewer side receives channels created by host)
         let tx_dc = event_tx.clone();
@@ -113,6 +118,7 @@ impl PeerManager {
         let scrn_dc_cb = screen_dc.clone();
         let file_dc_cb = file_dc.clone();
         let aud_dc_cb = audio_dc.clone();
+        let clipboard_cb = clipboard_dc.clone();
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let tx = tx_dc.clone();
             let label = dc.label().to_string();
@@ -120,9 +126,10 @@ impl PeerManager {
             let scrn = scrn_dc_cb.clone();
             let file = file_dc_cb.clone();
             let aud = aud_dc_cb.clone();
+            let clipboard = clipboard_cb.clone();
             let dc_ref = dc.clone();
             Box::pin(async move {
-                if is_host || !matches!(label.as_str(), "control" | "file" | "screen" | "audio") {
+                if is_host || !matches!(label.as_str(), "control" | "file" | "screen" | "audio" | "clipboard") {
                     let _ = dc.close().await;
                     return;
                 }
@@ -141,6 +148,7 @@ impl PeerManager {
                     "audio" => {
                         *aud.lock().unwrap() = Some(dc_ref);
                     }
+                    "clipboard" => { *clipboard.lock().unwrap() = Some(dc_ref); }
                     _ => {}
                 }
             })
@@ -153,6 +161,7 @@ impl PeerManager {
             screen_dc,
             file_dc,
             audio_dc,
+            clipboard_dc,
             is_host,
         };
 
@@ -172,17 +181,20 @@ impl PeerManager {
         let screen = self.pc.create_data_channel("screen", None).await?;
         let file = self.pc.create_data_channel("file", None).await?;
         let audio = self.pc.create_data_channel("audio", None).await?;
+        let clipboard = self.pc.create_data_channel("clipboard", None).await?;
         info!("[webrtc] created 4 data channels");
 
         Self::bind_data_channel(&control, "control", self.event_tx.clone()).await;
         Self::bind_data_channel(&screen, "screen", self.event_tx.clone()).await;
         Self::bind_data_channel(&file, "file", self.event_tx.clone()).await;
         Self::bind_data_channel(&audio, "audio", self.event_tx.clone()).await;
+        Self::bind_data_channel(&clipboard, "clipboard", self.event_tx.clone()).await;
 
         *self.control_dc.lock().unwrap() = Some(control);
         *self.screen_dc.lock().unwrap() = Some(screen);
         *self.file_dc.lock().unwrap() = Some(file);
         *self.audio_dc.lock().unwrap() = Some(audio);
+        *self.clipboard_dc.lock().unwrap() = Some(clipboard);
         Ok(())
     }
 
@@ -199,10 +211,12 @@ impl PeerManager {
             })
         }));
         let closed = tx.clone();
+        let is_clipboard = label == "clipboard";
         dc.on_close(Box::new(move || {
             let tx = closed.clone();
             Box::pin(async move {
-                let _ = tx.send(PeerEvent::ChannelClosed).await;
+                let event = if is_clipboard { PeerEvent::ClipboardClosed } else { PeerEvent::ChannelClosed };
+                let _ = tx.send(event).await;
             })
         }));
 
@@ -213,6 +227,10 @@ impl PeerManager {
             let tx = tx_msg.clone();
             Box::pin(async move {
                 match label.as_str() {
+                    "clipboard" => {
+                        let event = Self::clipboard_event(&msg.data);
+                        let _ = tx.send(event).await;
+                    }
                     "control" if msg.data.len() <= 1024 => {
                         if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
                             let _ = tx.send(PeerEvent::ControlMessage { data: text }).await;
@@ -341,6 +359,22 @@ impl PeerManager {
     }
 
     /// Send binary data on the screen DataChannel.
+    pub async fn send_clipboard(&self, message: &str) -> Result<(), std::io::Error> {
+        use std::io::{Error, ErrorKind};
+        if message.len() > crate::clipboard::MAX_WIRE {
+            return Err(Error::new(ErrorKind::InvalidInput, "Clipboard packet too large"));
+        }
+        let channel = self.clipboard_dc.lock().unwrap().clone()
+            .ok_or_else(|| Error::new(ErrorKind::NotConnected, "Clipboard channel unavailable"))?;
+        if channel.buffered_amount().await > crate::clipboard::MAX_WIRE {
+            return Err(Error::new(ErrorKind::WouldBlock, "Clipboard channel busy"));
+        }
+        channel.send_text(message.to_owned()).await
+            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "Clipboard delivery failed"))?;
+        Ok(())
+    }
+
+    /// Send binary data on the screen DataChannel.
     pub async fn send_screen(
         &self,
         data: &[u8],
@@ -349,6 +383,7 @@ impl PeerManager {
         if let Some(dc) = dc {
             dc.send(&bytes::Bytes::copy_from_slice(data)).await?;
         }
+
         Ok(())
     }
 
@@ -380,6 +415,16 @@ impl PeerManager {
     pub async fn close(&self) {
         if self.pc.close().await.is_err() {
             warn!("[webrtc] close failed");
+        }
+    }
+
+    fn clipboard_event(data: &[u8]) -> PeerEvent {
+        if data.len() > crate::clipboard::MAX_WIRE {
+            return PeerEvent::ClipboardNotice("Clipboard packet exceeds 128 KiB; not applied");
+        }
+        match std::str::from_utf8(data) {
+            Ok(data) => PeerEvent::ClipboardMessage { data: data.into() },
+            Err(_) => PeerEvent::ClipboardNotice("Invalid clipboard encoding; not applied"),
         }
     }
 }

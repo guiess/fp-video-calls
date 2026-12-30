@@ -1,5 +1,6 @@
 use crate::{
     app::AppCommand,
+    clipboard::{Access, Command as ClipboardCommand, Output as ClipboardOutput, Wire, Worker},
     capture::{self, CapturedFrame},
     codec::{self, AudioPlayer},
     display::{decode_stream, LatestFrame},
@@ -181,6 +182,7 @@ pub enum Update {
     File(Vec<u8>),
     Sent,
     Error(&'static str),
+    Notice(&'static str),
 }
 
 /// One attempt owns its channels, media and permissions. Dropping it cancels all work.
@@ -188,6 +190,7 @@ pub struct Session {
     pub commands: mpsc::Sender<AppCommand>,
     pub events: mpsc::Receiver<Update>,
     pub screen: LatestFrame,
+    pub clipboard: Access,
     cancel: Option<oneshot::Sender<()>>,
     stopped: std::sync::mpsc::Receiver<()>,
 }
@@ -198,10 +201,12 @@ struct Attempt {
     commands: mpsc::Receiver<AppCommand>,
     ui: mpsc::Sender<Update>,
     screen: LatestFrame,
+    clipboard: Access,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.clipboard.close();
         self.events.close();
         self.cancel.take();
         // Do not let process exit race the injection guard's release on the worker.
@@ -216,12 +221,14 @@ impl Session {
         let (stop, cancel) = oneshot::channel();
         let (finished, stopped) = std::sync::mpsc::sync_channel(1);
         let screen = LatestFrame::default();
+        let clipboard = Access::default();
         let attempt = Attempt {
             server,
             code,
             commands: receiver,
             ui: ui.clone(),
             screen: screen.clone(),
+            clipboard: clipboard.clone(),
         };
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -244,6 +251,7 @@ impl Session {
             commands,
             events,
             screen,
+            clipboard,
             cancel: Some(stop),
             stopped,
         }
@@ -268,6 +276,7 @@ impl Attempt {
             _ = wait_for_stop(stop_chord), if is_host => Err("Sharing stopped locally"),
             result = self.pair_and_stream(&mut socket) => result,
         };
+        self.clipboard.close();
         let _ = finished.send(());
         let _ = timeout(SEND_LIMIT, socket.close()).await;
         result
@@ -297,6 +306,7 @@ impl Attempt {
                     screen: &self.screen,
                     peer: rx,
                     user,
+                    clipboard: &self.clipboard,
                 },
             )
             .await;
@@ -364,6 +374,7 @@ struct Channels<'a> {
     screen: &'a LatestFrame,
     peer: mpsc::Receiver<PeerEvent>,
     user: String,
+    clipboard: &'a Access,
 }
 
 struct Link<'a> {
@@ -382,6 +393,61 @@ struct Media {
     frames: Frames,
     is_ready: bool,
     audio: Option<oneshot::Sender<()>>,
+    control_token: u64,
+    next_control_token: u64,
+    viewer_control: bool,
+}
+
+struct ClipboardLink {
+    access: Access,
+    worker: Option<Worker>,
+    is_open: bool,
+    remote_token: u64,
+    peer_session: Option<(String, u64, bool)>,
+    is_closed: bool,
+}
+
+impl ClipboardLink {
+    fn new(access: Access) -> Self {
+        Self { access, worker: None, is_open: false, remote_token: 0, peer_session: None, is_closed: false }
+    }
+    fn start(&mut self) {
+        if self.is_closed { return; }
+        self.access.activate();
+        self.worker = Some(Worker::start(self.access.clone()));
+    }
+    fn queue(&self, command: ClipboardCommand, ui: &mpsc::Sender<Update>) {
+        let result = self.worker.as_ref().ok_or(crate::clipboard::ClipboardError::Unavailable)
+            .and_then(|worker| worker.send(command));
+        if let Err(error) = result { let _ = ui.try_send(Update::Notice(error.notice())); }
+    }
+    async fn next(&mut self) -> Option<ClipboardOutput> {
+        match &mut self.worker {
+            Some(worker) => worker.events.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+    fn accept(&mut self, message: &Wire) -> bool {
+            match message {
+                Wire::Hello {session, generation, enabled} => {
+                    if let Some((previous, number, preference)) = &self.peer_session {
+                        if session != previous || generation < number { return false; }
+                        if generation == number { return enabled == preference; }
+                    }
+                    self.peer_session = Some((session.clone(), *generation, *enabled));
+                    self.access.observe_peer(*generation);
+                    true
+                }
+                Wire::Text {session, sender_generation, ..} =>
+                    self.peer_session.as_ref().is_some_and(|(peer, generation, _)| peer == session && generation == sender_generation),
+                Wire::Control {session, sender_generation, ..} | Wire::Failure {session, sender_generation, ..} =>
+                    self.peer_session.as_ref().is_some_and(|(peer, generation, _)| peer == session && generation == sender_generation),
+        }
+    }
+}
+
+impl Drop for ClipboardLink {
+    fn drop(&mut self) { self.access.close(); }
 }
 
 impl Link<'_> {
@@ -406,6 +472,8 @@ impl Link<'_> {
         let mut deadline = Instant::now() + HEARTBEAT_LIMIT;
         let setup_deadline = deadline;
         let mut readiness = crate::net::peer::Readiness::default();
+        let mut clipboard = ClipboardLink::new(channels.clipboard.clone());
+        let mut clipboard_tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(setup_deadline), if !media.is_ready => return Err("Peer setup timed out"),
@@ -418,20 +486,60 @@ impl Link<'_> {
                 },
                 result=&mut transfers => return result,
                 result=&mut screenshots, if self.is_host => return result,
+                _ = clipboard_tick.tick(), if media.is_ready && clipboard.is_open => {
+                    self.clipboard_send(clipboard.access.status(), channels.ui).await;
+                    if self.is_host {
+                        clipboard.queue(ClipboardCommand::Control(media.control_token), channels.ui);
+                    }
+                },
+                Some(output) = clipboard.next() => {
+                    self.clipboard_output(output, &mut clipboard, (&mut media, channels.ui)).await;
+                },
                 Some(command) = channels.commands.recv() => match command {
+                    AppCommand::ClipboardEnabled => {
+                        if clipboard.is_open && media.is_ready {
+                            self.clipboard_send(clipboard.access.status(), channels.ui).await;
+                        }
+                    }
+                    AppCommand::Paste(text) if !self.is_host && media.viewer_control => {
+                        if clipboard.access.is_enabled() {
+                            clipboard.queue(ClipboardCommand::Paste {text, token: clipboard.remote_token}, channels.ui);
+                        } else if clipboard.access.is_disabled() {
+                            self.shortcut("V").await?;
+                        } else {
+                            let _ = channels.ui.try_send(Update::Notice("Clipboard unavailable; paste not forwarded"));
+                        }
+                    }
+                    AppCommand::Copy {cut} if !self.is_host && media.viewer_control => {
+                        self.shortcut(if cut {"X"} else {"C"}).await?;
+                    }
+                    AppCommand::Copy {..} | AppCommand::Paste(_) => {}
                     AppCommand::SendFile(data) if !self.is_host => files.try_send(data).map_err(|_|"Transfer unavailable")?,
                     AppCommand::FileHandled if self.is_host => media.file_pending=false,
                     AppCommand::GrantControl{granted} if self.is_host => {
                         media.confirm_control(granted,channels.ui)?;
                         timeout(SEND_LIMIT,self.permission(granted)).await.map_err(|_|"Control stalled")??;
+                        clipboard.queue(ClipboardCommand::Control(media.control_token), channels.ui);
                     }
                     _ => timeout(SEND_LIMIT, self.command(&mut media, command)).await.map_err(|_| "Command stalled")??,
                 },
                 Some(event) = channels.peer.recv() => match event {
                     PeerEvent::ChannelClosed => return Err("Peer channel closed"),
+                    PeerEvent::ClipboardClosed => {
+                        clipboard.access.close();
+                        clipboard.is_open = false;
+                        clipboard.is_closed = true;
+                        let _ = channels.ui.try_send(Update::Notice("Clipboard unavailable; core remote control remains connected"));
+                    }
+                    PeerEvent::ClipboardNotice(message) => { let _ = channels.ui.try_send(Update::Notice(message)); }
+                    PeerEvent::ChannelOpen(label) if label == "clipboard" => { clipboard.is_open = true; }
+                    PeerEvent::ClipboardMessage {data} if media.is_ready => {
+                        self.clipboard_receive(&data, &mut clipboard, (&media, channels.ui));
+                    }
                     PeerEvent::ChannelOpen(label) if readiness.open(&label) => {
                         media.start(self.is_host, capture.take().ok_or("Capture already running")?, audio.clone());
                         channels.ui.try_send(Update::Joined(channels.user.clone())).map_err(|_| "Display unavailable")?;
+                        clipboard.start();
                     }
                     PeerEvent::LocalSignal { signal } => timeout(SEND_LIMIT, self.signal(socket, signal)).await.map_err(|_| "Signaling stalled")??,
                     PeerEvent::ScreenData {data} if !self.is_host => {
@@ -439,6 +547,7 @@ impl Link<'_> {
                     }
                     _ => {
                         if media.handle(event, channels.ui, self.is_host)? == Reply::Released {
+                            clipboard.queue(ClipboardCommand::Control(0), channels.ui);
                             timeout(SEND_LIMIT, self.acknowledge_release()).await.map_err(|_|"Control release stalled")??;
                         }
                     }
@@ -447,6 +556,63 @@ impl Link<'_> {
                     .map_err(|_| "Audio stalled")?.map_err(|_| "Audio failed")?,
             }
         }
+    }
+
+    fn clipboard_receive(&self, data: &str, clipboard: &mut ClipboardLink, context: (&Media, &mpsc::Sender<Update>)) {
+        let (media, ui) = context;
+        let message = match Wire::parse(data) {
+            Ok(message) => message,
+            Err(error) => { let _ = ui.try_send(Update::Notice(error.notice())); return; }
+        };
+        if !clipboard.accept(&message) { return; }
+        if let Wire::Text { token, .. } = &message {
+            if *token != 0 && (!self.is_host || *token != media.control_token || !media.permission.is_granted()) {
+                let _ = ui.try_send(Update::Notice("Clipboard paste cancelled: input control is not current"));
+                return;
+            }
+        }
+        clipboard.queue(ClipboardCommand::Receive(message), ui);
+    }
+
+    async fn clipboard_output(&self, output: ClipboardOutput, clipboard: &mut ClipboardLink, context: (&mut Media, &mpsc::Sender<Update>)) {
+        let (media, ui) = context;
+        match output {
+            ClipboardOutput::Send(message) if clipboard.is_open && clipboard.access.allows(&message) => {
+                self.clipboard_send(message, ui).await;
+            }
+            ClipboardOutput::Ready { token, epoch, completed } => {
+                if self.is_host && media.permission.is_granted() {
+                    if let Some(input) = &mut media.input {
+                        if clipboard.access.with_paste((epoch, token, media.control_token), || tap_shortcut(input.as_mut(), "V")).is_err() {
+                            let _ = ui.try_send(Update::Notice("Remote clipboard paste input failed"));
+                        }
+                    }
+                    let _ = completed.try_send(());
+                }
+            }
+            ClipboardOutput::Control(token) if !self.is_host => clipboard.remote_token = token,
+            ClipboardOutput::Notice(error) => { let _ = ui.try_send(Update::Notice(error.notice())); }
+            _ => {}
+        }
+    }
+
+    async fn clipboard_send(&self, message: Wire, ui: &mpsc::Sender<Update>) {
+        let data = match message.encode() {
+            Ok(data) => data,
+            Err(error) => { let _ = ui.try_send(Update::Notice(error.notice())); return; }
+        };
+        if !matches!(timeout(Duration::from_millis(250), self.peer.send_clipboard(&data)).await, Ok(Ok(()))) {
+            let _ = ui.try_send(Update::Notice("Clipboard delivery unavailable; action was not completed"));
+        }
+    }
+
+    async fn shortcut(&self, key: &str) -> Result<()> {
+        for message in shortcut_messages(key) {
+            let data = serde_json::to_string(&message).map_err(|_| "Invalid shortcut")?;
+            timeout(SEND_LIMIT, self.peer.send_control(&data)).await
+                .map_err(|_| "Shortcut stalled")?.map_err(|_| "Shortcut delivery failed")?;
+        }
+        Ok(())
     }
 
     async fn signal(&self, socket: &Signaling, signal: Value) -> Result<()> {
@@ -604,12 +770,15 @@ impl Media {
 
     fn decide(&mut self, grant: bool) -> Result<()> {
         if !grant {
+            self.control_token = 0;
             self.permission.revoke();
             if let Some(mut input) = self.input.take() {
                 input.release_all()?;
             }
         } else if self.permission.grant() {
             self.input = Some(Box::new(InputInjector::new()?));
+            self.next_control_token += 1;
+            self.control_token = self.next_control_token;
         } else {
             return Err("No control request");
         }
@@ -664,16 +833,31 @@ impl Media {
             ControlRequest if is_host && self.permission.request() => {
                 Ok(Some(Update::ControlRequested))
             }
-            ControlRevoke if !is_host => Ok(Some(Update::Released)),
-            ControlGrant if !is_host => Ok(Some(Update::Granted(true))),
-            ControlDeny if !is_host => Ok(Some(Update::Granted(false))),
+            ControlRevoke if !is_host => { self.viewer_control = false; Ok(Some(Update::Released)) }
+            ControlGrant if !is_host => { self.viewer_control = true; Ok(Some(Update::Granted(true))) }
+            ControlDeny if !is_host => { self.viewer_control = false; Ok(Some(Update::Granted(false))) }
             _ if is_host && self.permission.is_granted() => {
                 if let Some(input) = &mut self.input {
                     input.handle(&message)?;
                 }
+
                 Ok(None)
             }
             _ => Ok(None),
         }
     }
+}
+
+fn shortcut_messages(key: &str) -> [ControlMessage; 2] {
+    [
+        ControlMessage::KeyDown { key: key.into(), modifiers: crate::protocol::Modifiers {ctrl: true, ..Default::default()} },
+        ControlMessage::KeyUp {key: key.into()},
+    ]
+}
+
+fn tap_shortcut(input: &mut dyn InputControl, key: &str) -> Result<()> {
+    let [down, up] = shortcut_messages(key);
+    let pressed = input.handle(&down);
+    let released = input.handle(&up);
+    pressed.and(released)
 }

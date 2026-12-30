@@ -70,6 +70,10 @@ impl RemoteInput {
     }
 
     fn key(&mut self, (id, down): (Key, bool), mods: egui::Modifiers) -> Option<Message> {
+        // Winit emits Copy/Cut/Paste instead of the shortcut's key-down.
+        if (mods.ctrl || mods.mac_cmd) && matches!(id, Key::C | Key::X | Key::V) {
+            return None;
+        }
         let name = id.name();
         let key = if name.len() == 1 {
             name.to_owned()

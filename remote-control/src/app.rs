@@ -125,6 +125,9 @@ enum Mode {
 /// Commands from the UI thread to the async signaling task.
 #[derive(Debug)]
 pub enum AppCommand {
+    ClipboardEnabled,
+    Paste(String),
+    Copy { cut: bool },
     Decide {
         request: String,
         allow: bool,
@@ -191,6 +194,22 @@ impl App {
         }
     }
 
+    fn clipboard_toolbar(&mut self, ui: &mut egui::Ui) {
+        let is_connected = matches!(self.host_state, HostState::Connected { .. })
+            || matches!(self.client_state, ClientState::Connected { .. });
+        let Some(session) = &self.session else { return; };
+        if !is_connected { return; }
+        let access = session.clipboard.clone();
+        ui.horizontal(|ui| {
+            ui.label(access.label());
+            let label = T::clipboard_toggle(self.lang, access.preference());
+            if ui.button(label).clicked() {
+                access.set_enabled(!access.preference());
+                self.send(AppCommand::ClipboardEnabled);
+            }
+        });
+    }
+
     fn send(&mut self, command: AppCommand) {
         if let Some(session) = &self.session {
             if session.commands.try_send(command).is_err() {
@@ -227,6 +246,7 @@ impl App {
                 Update::Pending(id) => self.client_state = ClientState::Pending(id),
                 Update::Joined(id) => self.join(id),
                 Update::Sent => self.is_sending = false,
+                Update::Notice(message) => self.notice = Some(message),
                 Update::ControlRequested => self.control_pending_request = true,
                 Update::Granted(granted) => self.set_control(granted),
                 Update::Released => open_picker |= self.confirm_release(),
@@ -443,6 +463,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(message)=self.notice {ui.label(message);}
+            self.clipboard_toolbar(ui);
             match self.mode {
                 Mode::Home => {
                     let l = self.lang;
@@ -586,6 +607,19 @@ impl eframe::App for App {
                             if is_control_active {
                                 ui.input(|i| {
                                     for event in &i.events {
+                                        match event {
+                                            egui::Event::Copy => { self.send(AppCommand::Copy { cut: false }); continue; }
+                                            egui::Event::Cut => { self.send(AppCommand::Copy { cut: true }); continue; }
+                                            egui::Event::Paste(text) => {
+                                                if text.len() <= crate::clipboard::MAX_TEXT {
+                                                    self.send(AppCommand::Paste(text.clone()));
+                                                } else {
+                                                    self.notice = Some(crate::clipboard::ClipboardError::TooLarge.notice());
+                                                }
+                                                continue;
+                                            }
+                                            _ => {}
+                                        }
                                         if let Some(msg)=self.remote_input.message(event,rect) {
                                             if let Ok(message)=serde_json::to_string(&msg) {
                                                 self.send(AppCommand::SendControl {message});

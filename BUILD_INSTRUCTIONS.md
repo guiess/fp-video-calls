@@ -268,6 +268,39 @@ The reviewed source currently reports 3 errors and 58 warnings, recorded in
 [docs/validation-status.md](docs/validation-status.md). No lint baseline is
 retained in the repository.
 
+## Windows desktop remote control
+
+From `remote-control`, with the existing Rust/MSVC x64 toolchain:
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc clipboard
+cargo test --locked
+cargo build --locked --release
+.\target\release\m2-remote-control.exe
+```
+
+The last two commands use the installed host target; verify `rustc -vV` reports
+`x86_64-pc-windows-msvc`. To cross-target explicitly, use
+`cargo build --locked --release --target x86_64-pc-windows-msvc` and the matching
+`target\x86_64-pc-windows-msvc\release` output instead.
+
+Clipboard tests use synthetic adapters and local two-peer WebRTC transport:
+they do not read/write the desktop clipboard, inject OS input or start capture.
+The release GUI is for manual UAT on two PCs, not an automated OS test.
+
+With Node 24 on `PATH` and the existing server development dependencies restored,
+`cargo test --locked -- --include-ignored` also runs the local Socket.IO/RC v2
+interoperability regression.
+
+If a running client locks the normal release executable, leave it untouched and
+build separately:
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'target\clipboard-build'
+cargo build --locked --release
+.\target\clipboard-build\release\m2-remote-control.exe
+```
+
 ## Validation order
 
 1. Documentation tests.

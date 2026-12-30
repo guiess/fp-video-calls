@@ -58,6 +58,7 @@ pub fn render(ui: &mut egui::Ui, state: &HostState, l: Lang) -> HostAction {
                 ui.label(T::compare(l));
                 ui.monospace(&id[..8]);
                 ui.label(T::share_media(l));
+                ui.label(T::clipboard_sharing(l));
                 for (label, allow) in [(T::deny(l), false), (T::allow(l), true)] {
                     if ui.button(label).clicked() {
                         action = HostAction::Decide {

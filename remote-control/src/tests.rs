@@ -468,6 +468,7 @@ impl Endpoint {
     async fn packet(&mut self) -> PeerEvent {
         loop {
             match self.events.recv().await.unwrap() {
+                PeerEvent::ChannelOpen(label) if label == "clipboard" => continue,
                 PeerEvent::ConnectionState { .. } | PeerEvent::LocalSignal { .. } => continue,
                 event => return event,
             }
@@ -557,5 +558,20 @@ fn reported_dependency_floors() {
             numbers.as_slice() >= floor.as_slice(),
             "{name} below minimum"
         );
+    }
+}
+#[test]
+fn clipboard_shortcut_events_never_duplicate_regular_remote_input() {
+    use crate::ui::remote_input::RemoteInput;
+    let mut input = RemoteInput::default();
+    let rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(50., 50.));
+    for key in [egui::Key::C, egui::Key::X, egui::Key::V] {
+        for pressed in [true, false] {
+            let event = egui::Event::Key { key, physical_key: None, repeat: false, pressed, modifiers: egui::Modifiers::CTRL };
+            assert!(input.message(&event, rect).is_none());
+        }
+    }
+    for event in [egui::Event::Copy, egui::Event::Cut, egui::Event::Paste("你好".into())] {
+        assert!(input.message(&event, rect).is_none());
     }
 }

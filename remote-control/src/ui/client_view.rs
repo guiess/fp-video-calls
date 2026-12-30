@@ -93,6 +93,7 @@ pub fn render(
         match state {
             ClientState::Idle => {
                 ui.label(T::enter_code(l));
+                ui.label(T::clipboard_sharing(l));
                 ui.add_space(8.0);
 
                 let response = ui.add(
@@ -123,6 +124,7 @@ pub fn render(
             }
             ClientState::Connecting | ClientState::Pending(_) => {
                 ui.label(T::connecting(l));
+                ui.label(T::clipboard_sharing(l));
                 if let ClientState::Pending(id) = state {
                     ui.label(T::compare(l));
                     ui.monospace(&id[..8]);

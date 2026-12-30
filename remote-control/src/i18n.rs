@@ -25,6 +25,20 @@ impl Default for Lang {
 pub struct T;
 
 impl T {
+    pub fn clipboard_sharing(l: Lang) -> &'static str {
+        match l {
+            Lang::Ru => "После разрешения просмотра новые текстовые копии автоматически передаются в обе стороны. Текущий буфер не передаётся. Любой участник может отключить обмен. Управление клавиатурой и мышью разрешается отдельно.",
+            Lang::En => "After viewing approval, new text copies are shared automatically in both directions. Existing clipboard text is not sent. Either PC can turn sharing off. Keyboard/mouse control needs separate approval.",
+        }
+    }
+    pub fn clipboard_toggle(l: Lang, is_enabled: bool) -> &'static str {
+        match (l, is_enabled) {
+            (Lang::Ru, true) => "Отключить обмен буфером",
+            (Lang::Ru, false) => "Включить обмен буфером",
+            (Lang::En, true) => "Turn clipboard off",
+            (Lang::En, false) => "Turn clipboard on",
+        }
+    }
     pub fn sharing_now(l: Lang) -> &'static str {
         match l {
             Lang::Ru => "Показ экрана и системный звук • Остановить: Ctrl+Alt+F10",
