@@ -46,6 +46,20 @@ fn picker_waits_for_remote_release_even_if_denial_arrives_first() {
 }
 
 #[test]
+fn session_failure_cancels_pending_picker_without_release_confirmation() {
+    let mut app = App::new();
+    app.mode = Mode::Client;
+    app.join("host".into());
+    app.set_control(true);
+    app.choose_file();
+    assert_eq!(app.release, Release::ForPicker);
+    app.fail("Peer channel closed");
+    assert!(matches!(app.client_state, ClientState::Error(_)));
+    assert!(!app.confirm_release());
+    assert!(app.dialog.is_none());
+}
+
+#[test]
 fn picker_failure_is_nonfatal_and_pending_control_blocks_save() {
     let mut app = App::new();
     app.mode = Mode::Client;

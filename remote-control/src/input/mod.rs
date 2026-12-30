@@ -16,6 +16,45 @@ fn pointer_mapping_refreshes_after_resize_and_rejects_unavailable_display() {
 }
 
 #[test]
+fn explicit_cleanup_attempts_every_input_and_retries_only_failures_on_drop() {
+    use std::{cell::RefCell, rc::Rc};
+    struct Device {
+        released: Rc<RefCell<Vec<Pressed>>>,
+        fail_mouse: bool,
+    }
+    impl Output for Device {
+        fn change(&mut self, item: Pressed, down: bool) -> bool {
+            if down {
+                return true;
+            }
+            self.released.borrow_mut().push(item);
+            !(self.fail_mouse && matches!(item, Pressed::Button(_)))
+        }
+    }
+    let ctrl = Pressed::Key(Key::Control);
+    let tab = Pressed::Key(Key::Tab);
+    let left = Pressed::Button(Button::Left);
+    for fail_mouse in [false, true] {
+        let released = Rc::new(RefCell::new(Vec::new()));
+        let mut held = Held::new(Device {
+            released: released.clone(),
+            fail_mouse,
+        });
+        for input in [ctrl, tab, left] {
+            held.press(input);
+        }
+        assert_eq!(held.release_all().is_err(), fail_mouse);
+        assert_eq!(*released.borrow(), [left, tab, ctrl]);
+        drop(held);
+        let mut expected = vec![left, tab, ctrl];
+        if fail_mouse {
+            expected.push(left);
+        }
+        assert_eq!(*released.borrow(), expected);
+    }
+}
+
+#[test]
 fn disposal_releases_only_held_inputs_once_in_reverse_order() {
     use std::{cell::RefCell, rc::Rc};
     #[derive(Clone, Default)]
@@ -61,6 +100,12 @@ trait Output {
     fn change(&mut self, item: Pressed, down: bool) -> bool;
 }
 
+/// A session must confirm release of every injected input before acknowledging revocation.
+pub(crate) trait InputControl {
+    fn handle(&mut self, message: &ControlMessage) -> Result<(), &'static str>;
+    fn release_all(&mut self) -> Result<(), &'static str>;
+}
+
 impl Output for Enigo {
     fn change(&mut self, item: Pressed, down: bool) -> bool {
         let direction = if down {
@@ -100,14 +145,25 @@ impl<T: Output> Held<T> {
             }
         }
     }
+
+    fn release_all(&mut self) -> Result<(), &'static str> {
+        // Keep failed releases for the fallback retry, but never strand other inputs.
+        for index in (0..self.items.len()).rev() {
+            if self.device.change(self.items[index], false) {
+                self.items.remove(index);
+            }
+        }
+        self.items
+            .is_empty()
+            .then_some(())
+            .ok_or("Input release failed")
+    }
 }
 
 impl<T: Output> Drop for Held<T> {
     fn drop(&mut self) {
-        for item in self.items.drain(..).rev() {
-            if !self.device.change(item, false) {
-                tracing::warn!("Input release failed");
-            }
+        if self.release_all().is_err() {
+            tracing::warn!("Input release failed during teardown");
         }
     }
 }
@@ -154,9 +210,14 @@ impl InputInjector {
             MouseButton::Middle => Button::Middle,
         }
     }
+}
 
-    /// Handle a control message by injecting the appropriate OS input.
-    pub fn handle(&mut self, msg: &ControlMessage) -> Result<(), &'static str> {
+impl InputControl for InputInjector {
+    fn release_all(&mut self) -> Result<(), &'static str> {
+        self.held.release_all()
+    }
+
+    fn handle(&mut self, msg: &ControlMessage) -> Result<(), &'static str> {
         match msg {
             ControlMessage::MouseMove { x, y } => {
                 self.move_pointer(*x, *y)?;
@@ -212,7 +273,9 @@ impl InputInjector {
         }
         Ok(())
     }
+}
 
+impl InputInjector {
     fn map_key(key: &str) -> Option<Key> {
         match key {
             "Enter" => Some(Key::Return),

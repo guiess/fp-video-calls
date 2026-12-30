@@ -3,7 +3,7 @@ use crate::{
     capture::{self, CapturedFrame},
     codec::{self, AudioPlayer},
     display::{decode_stream, LatestFrame},
-    input::InputInjector,
+    input::{InputControl, InputInjector},
     net::{
         peer::{PeerEvent, PeerManager},
         signaling::{Event, Pairing, Result, Signaling},
@@ -56,11 +56,52 @@ async fn emergency_stop_does_not_depend_on_window_repaints() {
     assert_eq!(polls, 2);
 }
 
+#[cfg(test)]
+struct TestInput(Result<()>);
+
+#[cfg(test)]
+impl crate::input::InputControl for TestInput {
+    fn release_all(&mut self) -> Result<()> {
+        self.0
+    }
+    fn handle(&mut self, _: &ControlMessage) -> Result<()> {
+        panic!("unexpected input during release")
+    }
+}
+
+#[test]
+fn failed_cleanup_blocks_both_revoke_ack_and_local_control_off_confirmation() {
+    for viewer_requested in [true, false] {
+        let (ui, mut events) = mpsc::channel(4);
+        let mut media = Media {
+            is_ready: true,
+            input: Some(Box::new(TestInput(Err("Input release failed")))),
+            ..Default::default()
+        };
+        assert!(media.permission.request() && media.permission.grant());
+        if viewer_requested {
+            let revoke = PeerEvent::ControlMessage {
+                data: r#"{"type":"control_revoke"}"#.into(),
+            };
+            assert_eq!(media.handle(revoke, &ui, true), Err("Input release failed"));
+        } else {
+            assert_eq!(
+                media.confirm_control(false, &ui),
+                Err("Input release failed")
+            );
+        }
+        assert!(events.try_recv().is_err());
+        assert!(!media.permission.is_granted());
+        assert!(media.input.is_none());
+    }
+}
+
 #[test]
 fn viewer_release_ack_is_sent_only_after_host_revocation() {
     let (ui, mut events) = mpsc::channel(4);
     let mut media = Media {
         is_ready: true,
+        input: Some(Box::new(TestInput(Ok(())))),
         ..Default::default()
     };
     assert!(media.permission.request() && media.permission.grant());
@@ -68,6 +109,7 @@ fn viewer_release_ack_is_sent_only_after_host_revocation() {
         data: r#"{"type":"control_revoke"}"#.into(),
     };
     assert_eq!(media.handle(revoke(), &ui, true).unwrap(), Reply::Released);
+    assert!(media.input.is_none());
     assert!(!media.permission.is_granted());
     assert!(matches!(events.try_recv(), Ok(Update::Granted(false))));
     assert_eq!(media.handle(revoke(), &ui, false).unwrap(), Reply::None);
@@ -333,7 +375,7 @@ struct Link<'a> {
 #[derive(Default)]
 struct Media {
     permission: Permission,
-    input: Option<InputInjector>,
+    input: Option<Box<dyn InputControl>>,
     player: Option<AudioPlayer>,
     transfer: Transfer,
     file_pending: bool,
@@ -562,10 +604,12 @@ impl Media {
 
     fn decide(&mut self, grant: bool) -> Result<()> {
         if !grant {
-            self.input = None;
             self.permission.revoke();
+            if let Some(mut input) = self.input.take() {
+                input.release_all()?;
+            }
         } else if self.permission.grant() {
-            self.input = Some(InputInjector::new()?);
+            self.input = Some(Box::new(InputInjector::new()?));
         } else {
             return Err("No control request");
         }
@@ -578,7 +622,6 @@ impl Media {
         ui: &mpsc::Sender<Update>,
         is_host: bool,
     ) -> Result<Reply> {
-        let mut reply = Reply::None;
         let update = match event {
             PeerEvent::ConnectionState { state }
                 if matches!(state.as_str(), "Failed" | "Disconnected" | "Closed") =>
@@ -588,7 +631,8 @@ impl Media {
             PeerEvent::ControlMessage { data } if self.is_ready => {
                 let message = ControlMessage::parse(&data)?;
                 if is_host && matches!(message, ControlMessage::ControlRevoke) {
-                    reply = Reply::Released;
+                    self.confirm_control(false, ui)?;
+                    return Ok(Reply::Released);
                 }
                 self.control(message, is_host)?
             }
@@ -611,7 +655,7 @@ impl Media {
         if let Some(update) = update {
             ui.try_send(update).map_err(|_| "Display queue full")?;
         }
-        Ok(reply)
+        Ok(Reply::None)
     }
 
     fn control(&mut self, message: ControlMessage, is_host: bool) -> Result<Option<Update>> {
@@ -620,11 +664,7 @@ impl Media {
             ControlRequest if is_host && self.permission.request() => {
                 Ok(Some(Update::ControlRequested))
             }
-            ControlRevoke if is_host => {
-                self.decide(false)?;
-                Ok(Some(Update::Granted(false)))
-            }
-            ControlRevoke => Ok(Some(Update::Released)),
+            ControlRevoke if !is_host => Ok(Some(Update::Released)),
             ControlGrant if !is_host => Ok(Some(Update::Granted(true))),
             ControlDeny if !is_host => Ok(Some(Update::Granted(false))),
             _ if is_host && self.permission.is_granted() => {
