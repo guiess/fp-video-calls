@@ -2,26 +2,56 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Desktop {
+pub(super) struct Desktop {
     revision: u64,
     text: Option<String>,
+    files: Vec<std::path::PathBuf>,
+    received: Option<u128>,
     reads: usize,
     writes: usize,
     failure: Option<ClipboardError>,
+    pub(super) copy_during_read: Option<String>,
+    pub(super) copy_after_write: Option<String>,
 }
 
 #[derive(Clone, Default)]
-struct Fake(Arc<Mutex<Desktop>>);
+pub(super) struct Fake(pub(super) Arc<Mutex<Desktop>>);
 
 impl ClipboardAdapter for Fake {
     fn revision(&mut self) -> ClipboardResult<u64> {
         let desktop = self.0.lock().unwrap();
         desktop.failure.map_or(Ok(desktop.revision), Err)
     }
-    fn read(&mut self) -> ClipboardResult<Option<String>> {
+    fn read(&mut self) -> ClipboardResult<ClipboardSnapshot> {
         let mut desktop = self.0.lock().unwrap();
         desktop.reads += 1;
-        desktop.failure.map_or(Ok(desktop.text.clone()), Err)
+        if let Some(text) = desktop.copy_during_read.take() {
+            desktop.revision += 1;
+            desktop.text = Some(text);
+        }
+        desktop.failure.map_or(
+            Ok(ClipboardSnapshot {
+                revision: desktop.revision,
+                text: desktop.text.clone(),
+                files: desktop.files.clone(),
+            }),
+            Err,
+        )
+    }
+    fn write_files(
+        &mut self,
+        _access: Access,
+        _ticket: Admission,
+        id: u128,
+    ) -> ClipboardResult<u64> {
+        let mut desktop = self.0.lock().unwrap();
+        desktop.received = Some(id);
+        desktop.text = None;
+        desktop.revision += 1;
+        Ok(desktop.revision)
+    }
+    fn received_files(&self) -> Option<u128> {
+        self.0.lock().unwrap().received
     }
     fn write(&mut self, text: &str) -> ClipboardResult<u64> {
         let mut desktop = self.0.lock().unwrap();
@@ -29,19 +59,28 @@ impl ClipboardAdapter for Fake {
             return Err(error);
         }
         desktop.writes += 1;
+        desktop.received = None;
+        desktop.files.clear();
         desktop.revision += 1;
         desktop.text = Some(text.into());
-        Ok(desktop.revision)
+        let revision = desktop.revision;
+        if let Some(text) = desktop.copy_after_write.take() {
+            desktop.revision += 1;
+            desktop.text = Some(text);
+        }
+        Ok(revision)
     }
 }
 
-fn copy(desktop: &Fake, text: &str) {
+pub(super) fn copy(desktop: &Fake, text: &str) {
     let mut desktop = desktop.0.lock().unwrap();
     desktop.revision += 1;
+    desktop.files.clear();
+    desktop.received = None;
     desktop.text = Some(text.into());
 }
 
-fn endpoint(id: &str) -> (Engine<Fake>, Fake, Access) {
+pub(super) fn endpoint(id: &str) -> (Engine<Fake>, Fake, Access) {
     let desktop = Fake::default();
     let access = Access::default();
     (
@@ -51,7 +90,7 @@ fn endpoint(id: &str) -> (Engine<Fake>, Fake, Access) {
     )
 }
 
-fn pair(left: &mut Engine<Fake>, right: &mut Engine<Fake>) {
+pub(super) fn pair(left: &mut Engine<Fake>, right: &mut Engine<Fake>) {
     left.access.activate();
     right.access.activate();
     left.receive(right.status());
@@ -60,11 +99,11 @@ fn pair(left: &mut Engine<Fake>, right: &mut Engine<Fake>) {
     right.poll();
 }
 
-fn messages(outputs: Vec<Output>) -> Vec<Wire> {
+pub(super) fn messages(outputs: Vec<Output>) -> Vec<Wire> {
     outputs
         .into_iter()
         .filter_map(|output| match output {
-            Output::Send(message) => Some(message),
+            Output::Send(message) | Output::SendScoped { message, .. } => Some(message),
             _ => None,
         })
         .collect()
@@ -184,7 +223,9 @@ fn paste_completion_requires_write_success_and_current_access_and_input_token() 
     let epoch = outputs
         .iter()
         .find_map(|o| match o {
-            Output::Applied { token: 7, epoch } => Some(*epoch),
+            Output::Applied {
+                token: 7, epoch, ..
+            } => Some(*epoch),
             _ => None,
         })
         .unwrap();
@@ -246,8 +287,16 @@ async fn two_real_webrtc_peers_exchange_unicode_paste_and_off_without_os_access(
     };
     let (left_tx, mut left_rx) = mpsc::channel(64);
     let (right_tx, mut right_rx) = mpsc::channel(64);
-    let left_peer = PeerManager::new(vec![], left_tx, true).await.unwrap();
-    let right_peer = PeerManager::new(vec![], right_tx, false).await.unwrap();
+    let (mut left, desktop, access) = endpoint("left");
+    let (mut right, remote, remote_access) = endpoint("right");
+    access.activate();
+    remote_access.activate();
+    let left_peer = PeerManager::new_with_access((vec![], left_tx, true), access.clone())
+        .await
+        .unwrap();
+    let right_peer = PeerManager::new_with_access((vec![], right_tx, false), remote_access.clone())
+        .await
+        .unwrap();
     let offer = left_peer.create_offer().await.unwrap();
     let answer = right_peer.handle_signal(offer).await.unwrap().unwrap();
     left_peer.handle_signal(answer).await.unwrap();
@@ -286,12 +335,29 @@ async fn two_real_webrtc_peers_exchange_unicode_paste_and_off_without_os_access(
         .await
         .unwrap()
     }
-    let (mut left, desktop, access) = endpoint("left");
-    let (mut right, remote, remote_access) = endpoint("right");
-    access.activate();
-    remote_access.activate();
     right.receive(deliver(&left_peer, &mut right_rx, left.status()).await);
     left.receive(deliver(&right_peer, &mut left_rx, right.status()).await);
+    crate::explorer::exercise(&access, &remote_access).await;
+    crate::explorer::exercise(&remote_access, &access).await;
+    {
+        let mut source = desktop.0.lock().unwrap();
+        source.files.push("C:\\synthetic\\not-disclosed".into());
+        source.revision += 1;
+    }
+    let offer = messages(left.poll()).remove(0);
+    assert!(!offer.encode().unwrap().contains("not-disclosed"));
+    right.receive(deliver(&left_peer, &mut right_rx, offer).await);
+    assert!(remote.0.lock().unwrap().received.is_some());
+    assert!(right.poll().is_empty());
+    let request = PasteRequest {
+        admission: remote_access.admit_paste().unwrap(),
+        text: None,
+        token: 7,
+    };
+    let message = messages(right.paste_request(request)).remove(0);
+    let result = left.receive(deliver(&right_peer, &mut left_rx, message).await);
+    assert!(matches!(&result[..], [Output::Applied { token: 7, .. }]));
+    assert_eq!(desktop.0.lock().unwrap().writes, 0);
     copy(&desktop, "cross-PC\n你好 🦀");
     let outputs =
         right.receive(deliver(&left_peer, &mut right_rx, messages(left.poll()).remove(0)).await);
@@ -386,6 +452,7 @@ async fn later_clipboard_updates_wait_until_paste_input_consumes_written_text() 
         token,
         epoch,
         completed,
+        ..
     } = receiver.recv().await.unwrap()
     else {
         panic!("paste readiness");
@@ -395,7 +462,7 @@ async fn later_clipboard_updates_wait_until_paste_input_consumes_written_text() 
         remote.0.lock().unwrap().text.as_deref(),
         Some("paste first")
     );
-    completed.send(()).unwrap();
+    completed.send(true).unwrap();
     worker.join().unwrap();
     assert_eq!(
         remote.0.lock().unwrap().text.as_deref(),
@@ -420,6 +487,7 @@ async fn expired_paste_completion_cannot_inject_after_later_updates() {
         token,
         epoch,
         completed,
+        ..
     } = receiver.recv().await.unwrap()
     else {
         panic!("paste readiness");
@@ -427,7 +495,7 @@ async fn expired_paste_completion_cannot_inject_after_later_updates() {
     let notice = receiver.recv().await.unwrap();
     assert!(matches!(notice, Output::Notice(ClipboardError::Busy)));
     assert!(!access.can_paste(epoch, token, 7));
-    assert!(completed.send(()).is_err());
+    assert!(completed.send(true).is_err());
     worker.join().unwrap();
 }
 

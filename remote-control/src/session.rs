@@ -1,6 +1,7 @@
 use crate::{
     app::AppCommand,
-    clipboard::{Access, Command as ClipboardCommand, Output as ClipboardOutput, Wire, Worker},
+    clipboard::{Access, Admission, Command as ClipboardCommand, Output as ClipboardOutput, Wire, Worker, PasteRoute, guarded_send, SendProgress, Delivery},
+    ordered_input::{InputOrder, InputStep},
     capture::{self, CapturedFrame},
     codec::{self, AudioPlayer},
     display::{decode_stream, LatestFrame},
@@ -182,7 +183,6 @@ pub enum Update {
     File(Vec<u8>),
     Sent,
     Error(&'static str),
-    Notice(&'static str),
 }
 
 /// One attempt owns its channels, media and permissions. Dropping it cancels all work.
@@ -289,7 +289,7 @@ impl Attempt {
             .map_err(|_| "Pairing expired")??;
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let servers = turn::servers(&self.server).await?;
-        let peer = PeerManager::new(servers, tx, is_host)
+        let peer = PeerManager::new_with_access((servers, tx, is_host), self.clipboard.clone())
             .await
             .map_err(|_| "WebRTC unavailable")?;
         let link = Link {
@@ -402,24 +402,31 @@ struct ClipboardLink {
     access: Access,
     worker: Option<Worker>,
     is_open: bool,
-    remote_token: u64,
+    order: InputOrder,
     peer_session: Option<(String, u64, bool)>,
     is_closed: bool,
 }
 
 impl ClipboardLink {
     fn new(access: Access) -> Self {
-        Self { access, worker: None, is_open: false, remote_token: 0, peer_session: None, is_closed: false }
+        Self { access, worker: None, is_open: false, order: InputOrder::default(), peer_session: None, is_closed: false }
     }
     fn start(&mut self) {
-        if self.is_closed { return; }
         self.access.activate();
+        if self.is_closed { return; }
         self.worker = Some(Worker::start(self.access.clone()));
     }
-    fn queue(&self, command: ClipboardCommand, ui: &mpsc::Sender<Update>) {
+    fn queue(&self, command: ClipboardCommand) -> bool {
         let result = self.worker.as_ref().ok_or(crate::clipboard::ClipboardError::Unavailable)
             .and_then(|worker| worker.send(command));
-        if let Err(error) = result { let _ = ui.try_send(Update::Notice(error.notice())); }
+        if let Err(error) = result { self.access.report(error.notice()); }
+        result.is_ok()
+    }
+    fn control(&self, token: u64) {
+        self.access.set_control(token);
+        if self.is_open {
+            self.queue(ClipboardCommand::Control {token, admission:self.access.snapshot()});
+        }
     }
     async fn next(&mut self) -> Option<ClipboardOutput> {
         match &mut self.worker {
@@ -440,7 +447,7 @@ impl ClipboardLink {
                 }
                 Wire::Text {session, sender_generation, ..} =>
                     self.peer_session.as_ref().is_some_and(|(peer, generation, _)| peer == session && generation == sender_generation),
-                Wire::Control {session, sender_generation, ..} | Wire::Failure {session, sender_generation, ..} =>
+                Wire::Submitted {session, sender_generation, ..} | Wire::Control {session, sender_generation, ..} | Wire::Failure {session, sender_generation, ..} =>
                     self.peer_session.as_ref().is_some_and(|(peer, generation, _)| peer == session && generation == sender_generation),
         }
     }
@@ -475,7 +482,16 @@ impl Link<'_> {
         let mut clipboard = ClipboardLink::new(channels.clipboard.clone());
         let mut clipboard_tick = tokio::time::interval(Duration::from_secs(1));
         loop {
+            let now = std::time::Instant::now();
+            if clipboard.order.expire(now) {
+                clipboard.access.report("Paste submission timed out; result unknown");
+            }
             tokio::select! {
+                _ = std::future::ready(()), if clipboard.order.has_ready() => {
+                    if let Some(step) = clipboard.order.take_next(now) {
+                        self.ordered_input(step, &mut clipboard).await?;
+                    }
+                }
                 _ = tokio::time::sleep_until(setup_deadline), if !media.is_ready => return Err("Peer setup timed out"),
                 _ = tokio::time::sleep_until(deadline) => return Err("Signaling lost"),
                 _ = encoded.closed(), if !self.is_host => return Err("Screen decoder failed"),
@@ -487,9 +503,9 @@ impl Link<'_> {
                 result=&mut transfers => return result,
                 result=&mut screenshots, if self.is_host => return result,
                 _ = clipboard_tick.tick(), if media.is_ready && clipboard.is_open => {
-                    self.clipboard_send(clipboard.access.status(), channels.ui).await;
+                    self.clipboard_send(clipboard.access.status(), &clipboard.access, clipboard.access.snapshot()).await;
                     if self.is_host {
-                        clipboard.queue(ClipboardCommand::Control(media.control_token), channels.ui);
+                        clipboard.control(media.control_token);
                     }
                 },
                 Some(output) = clipboard.next() => {
@@ -498,20 +514,23 @@ impl Link<'_> {
                 Some(command) = channels.commands.recv() => match command {
                     AppCommand::ClipboardEnabled => {
                         if clipboard.is_open && media.is_ready {
-                            self.clipboard_send(clipboard.access.status(), channels.ui).await;
+                            self.clipboard_send(clipboard.access.status(), &clipboard.access, clipboard.access.snapshot()).await;
                         }
                     }
-                    AppCommand::Paste(text) if !self.is_host && media.viewer_control => {
-                        if clipboard.access.is_enabled() {
-                            clipboard.queue(ClipboardCommand::Paste {text, token: clipboard.remote_token}, channels.ui);
-                        } else if clipboard.access.is_disabled() {
-                            self.shortcut("V").await?;
-                        } else {
-                            let _ = channels.ui.try_send(Update::Notice("Clipboard unavailable; paste not forwarded"));
-                        }
+                    AppCommand::SendControl {ref message} if !self.is_host && matches!(ControlMessage::parse(message), Ok(ControlMessage::ControlRevoke)) => {
+                        clipboard.order.revoke();
+                        timeout(SEND_LIMIT, self.command(&mut media, command)).await.map_err(|_| "Command stalled")??;
                     }
-                    AppCommand::Copy {cut} if !self.is_host && media.viewer_control => {
-                        self.shortcut(if cut {"X"} else {"C"}).await?;
+                    AppCommand::Paste(_) | AppCommand::Copy {..} | AppCommand::SendControl {..} if !self.is_host && media.viewer_control => {
+                        let step = match command {
+                            AppCommand::Paste(request) => InputStep::Paste(request),
+                            AppCommand::Copy {cut} => InputStep::Copy(cut),
+                            AppCommand::SendControl {message} => InputStep::Control(message),
+                            _ => unreachable!(),
+                        };
+                        if let Some(step) = clipboard.order.accept(step, std::time::Instant::now())? {
+                            self.ordered_input(step, &mut clipboard).await?;
+                        }
                     }
                     AppCommand::Copy {..} | AppCommand::Paste(_) => {}
                     AppCommand::SendFile(data) if !self.is_host => files.try_send(data).map_err(|_|"Transfer unavailable")?,
@@ -519,19 +538,19 @@ impl Link<'_> {
                     AppCommand::GrantControl{granted} if self.is_host => {
                         media.confirm_control(granted,channels.ui)?;
                         timeout(SEND_LIMIT,self.permission(granted)).await.map_err(|_|"Control stalled")??;
-                        clipboard.queue(ClipboardCommand::Control(media.control_token), channels.ui);
+                        clipboard.control(media.control_token);
                     }
                     _ => timeout(SEND_LIMIT, self.command(&mut media, command)).await.map_err(|_| "Command stalled")??,
                 },
                 Some(event) = channels.peer.recv() => match event {
                     PeerEvent::ChannelClosed => return Err("Peer channel closed"),
                     PeerEvent::ClipboardClosed => {
-                        clipboard.access.close();
+                        clipboard.access.clipboard_unavailable();
                         clipboard.is_open = false;
                         clipboard.is_closed = true;
-                        let _ = channels.ui.try_send(Update::Notice("Clipboard unavailable; core remote control remains connected"));
+                        clipboard.access.report("Clipboard unavailable; core remote control remains connected");
                     }
-                    PeerEvent::ClipboardNotice(message) => { let _ = channels.ui.try_send(Update::Notice(message)); }
+                    PeerEvent::ClipboardNotice(message) => clipboard.access.report(message),
                     PeerEvent::ChannelOpen(label) if label == "clipboard" => { clipboard.is_open = true; }
                     PeerEvent::ClipboardMessage {data} if media.is_ready => {
                         self.clipboard_receive(&data, &mut clipboard, (&media, channels.ui));
@@ -547,9 +566,10 @@ impl Link<'_> {
                     }
                     _ => {
                         if media.handle(event, channels.ui, self.is_host)? == Reply::Released {
-                            clipboard.queue(ClipboardCommand::Control(0), channels.ui);
+                            clipboard.control(0);
                             timeout(SEND_LIMIT, self.acknowledge_release()).await.map_err(|_|"Control release stalled")??;
                         }
+                        if !media.viewer_control && !self.is_host {clipboard.order.revoke();}
                     }
                 },
                 Some(chunk) = audio_rx.recv() => timeout(SEND_LIMIT, self.peer.send_audio(&chunk.data)).await
@@ -558,52 +578,92 @@ impl Link<'_> {
         }
     }
 
+    async fn ordered_input(&self, step: InputStep, clipboard: &mut ClipboardLink) -> Result<()> {
+        match step {
+            InputStep::Control(message) => timeout(SEND_LIMIT, self.peer.send_control(&message)).await
+                .map_err(|_|"Command stalled")?.map_err(|_|"Control delivery failed")?,
+            InputStep::Copy(cut) => self.shortcut(if cut {"X"} else {"C"}).await?,
+            InputStep::Paste(request) => {
+                let id = request.admission.id;
+                match clipboard.access.paste_route(&request.admission) {
+                    PasteRoute::Shared => if clipboard.queue(ClipboardCommand::Paste(request)) {return Ok(());},
+                    PasteRoute::RemoteOnly => self.shortcut("V").await?,
+                    PasteRoute::Cancelled => clipboard.access.report("Clipboard paste cancelled"),
+                }
+                clipboard.order.complete(id);
+            }
+        }
+        Ok(())
+    }
+
     fn clipboard_receive(&self, data: &str, clipboard: &mut ClipboardLink, context: (&Media, &mpsc::Sender<Update>)) {
-        let (media, ui) = context;
+        let (media, _) = context;
         let message = match Wire::parse(data) {
             Ok(message) => message,
-            Err(error) => { let _ = ui.try_send(Update::Notice(error.notice())); return; }
+            Err(error) => { clipboard.access.report(error.notice()); return; }
         };
         if !clipboard.accept(&message) { return; }
         if let Wire::Text { token, .. } = &message {
             if *token != 0 && (!self.is_host || *token != media.control_token || !media.permission.is_granted()) {
-                let _ = ui.try_send(Update::Notice("Clipboard paste cancelled: input control is not current"));
+                clipboard.access.report("Clipboard paste cancelled: input control is not current");
                 return;
             }
         }
-        clipboard.queue(ClipboardCommand::Receive(message), ui);
+        clipboard.queue(ClipboardCommand::Receive {message, admission:clipboard.access.snapshot()});
     }
 
     async fn clipboard_output(&self, output: ClipboardOutput, clipboard: &mut ClipboardLink, context: (&mut Media, &mpsc::Sender<Update>)) {
-        let (media, ui) = context;
+        let (media, _) = context;
         match output {
             ClipboardOutput::Send(message) if clipboard.is_open && clipboard.access.allows(&message) => {
-                self.clipboard_send(message, ui).await;
+                self.clipboard_send(message, &clipboard.access, clipboard.access.snapshot()).await;
             }
-            ClipboardOutput::Ready { token, epoch, completed } => {
-                if self.is_host && media.permission.is_granted() {
-                    if let Some(input) = &mut media.input {
-                        if clipboard.access.with_paste((epoch, token, media.control_token), || tap_shortcut(input.as_mut(), "V")).is_err() {
-                            let _ = ui.try_send(Update::Notice("Remote clipboard paste input failed"));
-                        }
-                    }
-                    let _ = completed.try_send(());
+            ClipboardOutput::SendScoped {message, admission} => {
+                let id = admission.id;
+                if self.clipboard_send(message, &clipboard.access, admission).await == Delivery::NotSubmitted {
+                    clipboard.order.complete(id);
                 }
             }
-            ClipboardOutput::Control(token) if !self.is_host => clipboard.remote_token = token,
-            ClipboardOutput::Notice(error) => { let _ = ui.try_send(Update::Notice(error.notice())); }
+            ClipboardOutput::Submission {id, submitted} if !self.is_host => {
+                if clipboard.order.complete(id) && !submitted {
+                    clipboard.access.report("Remote paste was not submitted");
+                }
+            }
+            ClipboardOutput::Ready { token, epoch, completed } => {
+                let mut submitted = false;
+                if self.is_host && media.permission.is_granted() {
+                    if let Some(input) = &mut media.input {
+                        if clipboard.access.with_paste((epoch, token, media.control_token), || {
+                            tap_shortcut(input.as_mut(), "V")?;
+                            submitted = true;
+                            Ok(())
+                        }).is_err() {
+                            clipboard.access.report("Remote clipboard paste input failed");
+                        }
+                    }
+                }
+                let _ = completed.try_send(submitted);
+            }
+            ClipboardOutput::Control(token) if !self.is_host => clipboard.access.set_control(token),
+            ClipboardOutput::Notice(error) => clipboard.access.report(error.notice()),
             _ => {}
         }
     }
 
-    async fn clipboard_send(&self, message: Wire, ui: &mpsc::Sender<Update>) {
+    async fn clipboard_send(&self, message: Wire, access: &Access, ticket: Admission) -> Delivery {
         let data = match message.encode() {
             Ok(data) => data,
-            Err(error) => { let _ = ui.try_send(Update::Notice(error.notice())); return; }
+            Err(error) => { access.report(error.notice()); return Delivery::NotSubmitted; }
         };
-        if !matches!(timeout(Duration::from_millis(250), self.peer.send_clipboard(&data)).await, Ok(Ok(()))) {
-            let _ = ui.try_send(Update::Notice("Clipboard delivery unavailable; action was not completed"));
+        let progress = SendProgress::default();
+        let send = self.peer.send_clipboard_scoped(&data, (&ticket, &message, &progress), true);
+        let result = guarded_send(access, &ticket, &message, &progress, send).await;
+        match result {
+            Delivery::NotSubmitted => access.report("Clipboard delivery unavailable; action not sent"),
+            Delivery::Uncertain => access.report("Clipboard delivery unconfirmed"),
+            Delivery::Submitted => {}
         }
+        result
     }
 
     async fn shortcut(&self, key: &str) -> Result<()> {

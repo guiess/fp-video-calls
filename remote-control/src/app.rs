@@ -5,6 +5,8 @@ use crate::session::{Session, Update};
 use crate::ui::client_view::{self, ClientState};
 use crate::ui::host_view::{self, HostState};
 use crate::ui::remote_input::RemoteInput;
+use crate::ui::paste_intent::PasteBridge;
+use crate::clipboard::{Admission, PasteRequest, PasteRoute};
 use std::{path::PathBuf, sync::mpsc};
 
 enum DialogResult {
@@ -123,10 +125,9 @@ enum Mode {
 }
 
 /// Commands from the UI thread to the async signaling task.
-#[derive(Debug)]
 pub enum AppCommand {
     ClipboardEnabled,
-    Paste(String),
+    Paste(PasteRequest),
     Copy { cut: bool },
     Decide {
         request: String,
@@ -164,6 +165,8 @@ pub struct App {
     changing_control: bool,
     release: Release,
     remote_input: RemoteInput,
+    paste_bridge: PasteBridge,
+    notice_revision: u64,
 
     // Screen rendering (viewer side)
     screen_texture: Option<egui::TextureHandle>,
@@ -173,7 +176,11 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_bridge(PasteBridge::default())
+    }
+    pub fn with_bridge(paste_bridge: PasteBridge) -> Self {
         Self {
             mode: Mode::Home,
             lang: Lang::default(),
@@ -190,6 +197,8 @@ impl App {
             is_sending: false,
             changing_control: false,
             remote_input: RemoteInput::default(),
+            paste_bridge,
+            notice_revision: 0,
             control_pending_request: false,
         }
     }
@@ -217,8 +226,22 @@ impl App {
             }
         }
     }
+    fn paste_intent(&mut self, admission: Admission, text: Option<&str>) {
+        let Some(session) = &self.session else {return;};
+        let text = if session.clipboard.paste_route(&admission) == PasteRoute::Shared {
+            if text.is_some_and(|text| text.len() > crate::clipboard::MAX_TEXT) {
+                session.clipboard.report(crate::clipboard::ClipboardError::TooLarge.notice());
+                return;
+            }
+            text.map(str::to_owned)
+        } else {None};
+        let token = admission.input_token;
+        self.send(AppCommand::Paste(PasteRequest {admission, text, token}));
+    }
 
     fn stop(&mut self) {
+        self.paste_bridge.set_target(None, false);
+        self.notice_revision = 0;
         self.session = None;
         self.control_pending_request = false;
         self.incoming_file = None;
@@ -246,7 +269,6 @@ impl App {
                 Update::Pending(id) => self.client_state = ClientState::Pending(id),
                 Update::Joined(id) => self.join(id),
                 Update::Sent => self.is_sending = false,
-                Update::Notice(message) => self.notice = Some(message),
                 Update::ControlRequested => self.control_pending_request = true,
                 Update::Granted(granted) => self.set_control(granted),
                 Update::Released => open_picker |= self.confirm_release(),
@@ -265,6 +287,12 @@ impl App {
                 Some(ctx.load_texture("remote_screen", image, egui::TextureOptions::LINEAR));
         }
         self.poll_dialog();
+        if let Some(session) = &self.session {
+            if let Some((revision, message)) = session.clipboard.notice_since(self.notice_revision) {
+                self.notice_revision = revision;
+                self.notice = Some(message);
+            }
+        }
     }
 
     fn fail(&mut self, message: &str) {
@@ -607,14 +635,16 @@ impl eframe::App for App {
                             if is_control_active {
                                 ui.input(|i| {
                                     for event in &i.events {
+                                        if PasteBridge::is_marker(event) {
+                                            if let Some(admission) = self.paste_bridge.event(event) {self.paste_intent(admission, None);}
+                                            continue;
+                                        }
                                         match event {
                                             egui::Event::Copy => { self.send(AppCommand::Copy { cut: false }); continue; }
                                             egui::Event::Cut => { self.send(AppCommand::Copy { cut: true }); continue; }
                                             egui::Event::Paste(text) => {
-                                                if text.len() <= crate::clipboard::MAX_TEXT {
-                                                    self.send(AppCommand::Paste(text.clone()));
-                                                } else {
-                                                    self.notice = Some(crate::clipboard::ClipboardError::TooLarge.notice());
+                                                if let Some(admission) = self.session.as_ref().and_then(|session| session.clipboard.admit_paste()) {
+                                                    self.paste_intent(admission, Some(text));
                                                 }
                                                 continue;
                                             }
@@ -688,5 +718,7 @@ impl eframe::App for App {
                 }
             }
         });
+        let is_enabled = self.mode == Mode::Client && self.can_forward() && self.screen_texture.is_some() && ctx.input(|input| input.focused);
+        self.paste_bridge.set_target(self.session.as_ref().map(|session| session.clipboard.clone()), is_enabled);
     }
 }

@@ -27,8 +27,8 @@ pub struct T;
 impl T {
     pub fn clipboard_sharing(l: Lang) -> &'static str {
         match l {
-            Lang::Ru => "После разрешения просмотра новые текстовые копии автоматически передаются в обе стороны. Текущий буфер не передаётся. Любой участник может отключить обмен. Управление клавиатурой и мышью разрешается отдельно.",
-            Lang::En => "After viewing approval, new text copies are shared automatically in both directions. Existing clipboard text is not sent. Either PC can turn sharing off. Keyboard/mouse control needs separate approval.",
+            Lang::Ru => "После разрешения просмотра новые копии текста, файлов и папок доступны на обоих ПК без дополнительных запросов (до 100 МиБ за вставку). Текущий буфер не передаётся. Любой участник может отключить обмен. Управление клавиатурой и мышью разрешается отдельно.",
+            Lang::En => "After viewing approval, newly copied text, files and folders are shared both ways without further prompts (100 MiB per paste). Existing clipboard contents aren't sent. Either PC can turn sharing off. Keyboard/mouse control needs separate approval.",
         }
     }
     pub fn clipboard_toggle(l: Lang, is_enabled: bool) -> &'static str {

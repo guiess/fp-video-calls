@@ -286,6 +286,13 @@ The last two commands use the installed host target; verify `rustc -vV` reports
 
 Clipboard tests use synthetic adapters and local two-peer WebRTC transport:
 they do not read/write the desktop clipboard, inject OS input or start capture.
+
+For interactive Windows verification, run matching builds on two PCs with
+disposable files. After approval, copy a mixed selection with nested and empty
+folders, a Unicode filename and an empty file. Paste into a new Explorer folder
+on the other PC. Repeat in reverse using the context menu. Check contents,
+the 100 MiB aggregate boundary, cancellation on either PC, and a fresh copy
+after reconnect. The separate toolbar transfer still requires host approval.
 The release GUI is for manual UAT on two PCs, not an automated OS test.
 
 With Node 24 on `PATH` and the existing server development dependencies restored,

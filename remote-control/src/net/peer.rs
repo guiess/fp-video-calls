@@ -10,6 +10,7 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use crate::clipboard::{Access, Admission, Wire, ReceiveBudget, SendProgress};
 
 /// Events emitted by the peer connection layer.
 #[derive(Debug, Clone)]
@@ -48,15 +49,23 @@ pub struct PeerManager {
     audio_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     clipboard_dc: Arc<std::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     is_host: bool,
+    clipboard_access: Access,
+    clipboard_budget: Arc<std::sync::Mutex<ReceiveBudget>>,
 }
 
 impl PeerManager {
+    #[cfg(test)]
+    pub async fn new(servers: Vec<RTCIceServer>, events: mpsc::Sender<PeerEvent>, is_host: bool) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let access = Access::default();
+        access.activate();
+        Self::new_with_access((servers, events, is_host), access).await
+    }
     /// Create a new peer connection.
-    pub async fn new(
-        ice_servers: Vec<RTCIceServer>,
-        event_tx: mpsc::Sender<PeerEvent>,
-        is_host: bool,
+    pub async fn new_with_access(
+        (ice_servers, event_tx, is_host): (Vec<RTCIceServer>, mpsc::Sender<PeerEvent>, bool),
+        clipboard_access: Access,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let clipboard_budget = Arc::new(std::sync::Mutex::new(ReceiveBudget::new(std::time::Instant::now())));
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
 
@@ -71,8 +80,10 @@ impl PeerManager {
 
         // Monitor connection state
         let tx_state = event_tx.clone();
+        let connection_access = clipboard_access.clone();
         pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
             let tx = tx_state.clone();
+            if matches!(state, RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {connection_access.close();}
             Box::pin(async move {
                 let state_str = format!("{:?}", state);
                 info!("[webrtc] connection state: {}", state_str);
@@ -119,6 +130,8 @@ impl PeerManager {
         let file_dc_cb = file_dc.clone();
         let aud_dc_cb = audio_dc.clone();
         let clipboard_cb = clipboard_dc.clone();
+        let channel_access = clipboard_access.clone();
+        let channel_budget = clipboard_budget.clone();
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let tx = tx_dc.clone();
             let label = dc.label().to_string();
@@ -127,13 +140,19 @@ impl PeerManager {
             let file = file_dc_cb.clone();
             let aud = aud_dc_cb.clone();
             let clipboard = clipboard_cb.clone();
+            let access = channel_access.clone();
+            let budget = channel_budget.clone();
             let dc_ref = dc.clone();
             Box::pin(async move {
+                if !is_host && label == "clipboard-files-v1" {
+                    crate::explorer::bind(&dc, access).await;
+                    return;
+                }
                 if is_host || !matches!(label.as_str(), "control" | "file" | "screen" | "audio" | "clipboard") {
                     let _ = dc.close().await;
                     return;
                 }
-                Self::bind_data_channel(&dc, &label, tx).await;
+                Self::bind_data_channel(&dc, &label, (tx, access, budget)).await;
                 // Store the channel so the viewer can also send on it
                 match label.as_str() {
                     "control" => {
@@ -163,6 +182,8 @@ impl PeerManager {
             audio_dc,
             clipboard_dc,
             is_host,
+            clipboard_access,
+            clipboard_budget,
         };
 
         // Host creates DataChannels; viewer receives them via on_data_channel
@@ -182,13 +203,13 @@ impl PeerManager {
         let file = self.pc.create_data_channel("file", None).await?;
         let audio = self.pc.create_data_channel("audio", None).await?;
         let clipboard = self.pc.create_data_channel("clipboard", None).await?;
-        info!("[webrtc] created 4 data channels");
+        let explorer = self.pc.create_data_channel("clipboard-files-v1", None).await?;
+        crate::explorer::bind(&explorer, self.clipboard_access.clone()).await;
+        info!("[webrtc] created media, control and clipboard channels");
 
-        Self::bind_data_channel(&control, "control", self.event_tx.clone()).await;
-        Self::bind_data_channel(&screen, "screen", self.event_tx.clone()).await;
-        Self::bind_data_channel(&file, "file", self.event_tx.clone()).await;
-        Self::bind_data_channel(&audio, "audio", self.event_tx.clone()).await;
-        Self::bind_data_channel(&clipboard, "clipboard", self.event_tx.clone()).await;
+        for (channel, label) in [(&control,"control"),(&screen,"screen"),(&file,"file"),(&audio,"audio"),(&clipboard,"clipboard")] {
+            Self::bind_data_channel(channel, label, (self.event_tx.clone(), self.clipboard_access.clone(), self.clipboard_budget.clone())).await;
+        }
 
         *self.control_dc.lock().unwrap() = Some(control);
         *self.screen_dc.lock().unwrap() = Some(screen);
@@ -199,7 +220,7 @@ impl PeerManager {
     }
 
     /// Bind event handlers to a DataChannel.
-    async fn bind_data_channel(dc: &Arc<RTCDataChannel>, label: &str, tx: mpsc::Sender<PeerEvent>) {
+    async fn bind_data_channel(dc: &Arc<RTCDataChannel>, label: &str, (tx, access, budget): (mpsc::Sender<PeerEvent>, Access, Arc<std::sync::Mutex<ReceiveBudget>>)) {
         let label_open = label.to_string();
         let tx_open = tx.clone();
         dc.on_open(Box::new(move || {
@@ -212,8 +233,10 @@ impl PeerManager {
         }));
         let closed = tx.clone();
         let is_clipboard = label == "clipboard";
+        let close_access = access.clone();
         dc.on_close(Box::new(move || {
             let tx = closed.clone();
+            if is_clipboard {close_access.clipboard_unavailable();} else {close_access.close();}
             Box::pin(async move {
                 let event = if is_clipboard { PeerEvent::ClipboardClosed } else { PeerEvent::ChannelClosed };
                 let _ = tx.send(event).await;
@@ -225,11 +248,25 @@ impl PeerManager {
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let label = label_msg.clone();
             let tx = tx_msg.clone();
+            let access = access.clone();
+            let budget = budget.clone();
             Box::pin(async move {
                 match label.as_str() {
                     "clipboard" => {
+                        if !access.is_active() {return;}
+                        if !budget.lock().unwrap().admit(std::time::Instant::now(), msg.data.len()) {
+                            access.report("Clipboard receive rate/byte limit exceeded; update ignored");
+                            return;
+                        }
+                        if msg.data.len() <= 1024 {
+                            if let Ok(text) = std::str::from_utf8(&msg.data) {
+                                if let Ok(Wire::Hello {session,generation,enabled}) = Wire::parse(text) {
+                                    if !access.observe_hello(&session,generation,enabled) {return;}
+                                }
+                            }
+                        }
                         let event = Self::clipboard_event(&msg.data);
-                        let _ = tx.send(event).await;
+                        if tx.try_send(event).is_err() {access.report("Clipboard receive queue busy; update ignored");}
                     }
                     "control" if msg.data.len() <= 1024 => {
                         if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
@@ -359,8 +396,17 @@ impl PeerManager {
     }
 
     /// Send binary data on the screen DataChannel.
+    #[cfg(test)]
     pub async fn send_clipboard(&self, message: &str) -> Result<(), std::io::Error> {
+        let wire = Wire::parse(message).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid clipboard test packet"))?;
+        self.send_clipboard_scoped(message, (&self.clipboard_access.snapshot(), &wire, &SendProgress::default()), false).await
+    }
+
+    pub async fn send_clipboard_scoped(&self, message: &str, (ticket, wire, progress): (&Admission, &Wire, &SendProgress), is_guarded: bool) -> Result<(), std::io::Error> {
         use std::io::{Error, ErrorKind};
+        if is_guarded && (!self.clipboard_access.is_current(ticket) || !self.clipboard_access.allows(wire)) {
+            return Err(Error::new(ErrorKind::Interrupted, "Clipboard action revoked before submission"));
+        }
         if message.len() > crate::clipboard::MAX_WIRE {
             return Err(Error::new(ErrorKind::InvalidInput, "Clipboard packet too large"));
         }
@@ -369,6 +415,10 @@ impl PeerManager {
         if channel.buffered_amount().await > crate::clipboard::MAX_WIRE {
             return Err(Error::new(ErrorKind::WouldBlock, "Clipboard channel busy"));
         }
+        if is_guarded && (!self.clipboard_access.is_current(ticket) || !self.clipboard_access.allows(wire)) {
+            return Err(Error::new(ErrorKind::Interrupted,"Clipboard action revoked before submission"));
+        }
+        progress.started();
         channel.send_text(message.to_owned()).await
             .map_err(|_| Error::new(ErrorKind::BrokenPipe, "Clipboard delivery failed"))?;
         Ok(())
