@@ -1,5 +1,4 @@
 use eframe::egui;
-use tracing::warn;
 
 use crate::i18n::{Lang, T};
 use crate::session::{Session, Update};
@@ -14,6 +13,36 @@ enum DialogResult {
     Save(PathBuf),
     Saved,
     Failed(&'static str),
+}
+
+#[test]
+fn picker_waits_for_remote_release_even_if_denial_arrives_first() {
+    let mut app = App::new();
+    app.mode = Mode::Client;
+    app.join("viewer".into());
+    app.set_control(true);
+    let rect = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(10., 10.));
+    let arrow = |pressed| egui::Event::Key {
+        key: egui::Key::ArrowUp,
+        physical_key: None,
+        repeat: false,
+        pressed,
+        modifiers: egui::Modifiers::CTRL,
+    };
+    assert!(app.remote_input.message(&arrow(true), rect).is_some());
+    app.choose_file();
+    assert!(app.dialog.is_none());
+    assert!(!app.can_forward());
+    app.set_control(false);
+    assert!(app.dialog.is_none());
+    assert_eq!(app.release, Release::ForPicker);
+    assert!(app.confirm_release());
+    assert!(!app.confirm_release());
+    assert!(app.remote_input.message(&arrow(false), rect).is_none());
+    app.set_control(true);
+    app.choose_file();
+    app.stop();
+    assert!(!app.confirm_release());
 }
 
 #[test]
@@ -59,6 +88,13 @@ fn save_file(path: PathBuf, bytes: Vec<u8>) -> DialogResult {
         Ok(()) => DialogResult::Saved,
         Err(_) => DialogResult::Failed("Cannot save file; choose a new filename"),
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Release {
+    Idle,
+    Manual,
+    ForPicker,
 }
 
 /// Top-level app mode.
@@ -109,11 +145,11 @@ pub struct App {
     notice: Option<&'static str>,
     is_sending: bool,
     changing_control: bool,
+    release: Release,
     remote_input: RemoteInput,
 
     // Screen rendering (viewer side)
     screen_texture: Option<egui::TextureHandle>,
-    h264_decoder: Option<openh264::decoder::Decoder>,
 
     // Control state
     control_pending_request: bool, // host: viewer requested control, waiting for approval
@@ -131,7 +167,7 @@ impl App {
             session: None,
             incoming_file: None,
             screen_texture: None,
-            h264_decoder: None,
+            release: Release::Idle,
             dialog: None,
             notice: None,
             is_sending: false,
@@ -154,7 +190,7 @@ impl App {
         self.control_pending_request = false;
         self.incoming_file = None;
         self.screen_texture = None;
-        self.h264_decoder = None;
+        self.release = Release::Idle;
         self.dialog = None;
         self.notice = None;
         self.is_sending = false;
@@ -164,6 +200,7 @@ impl App {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        let mut open_picker = false;
         while let Some(session) = &mut self.session {
             let event = match session.events.try_recv() {
                 Ok(event) => event,
@@ -178,14 +215,20 @@ impl App {
                 Update::Sent => self.is_sending = false,
                 Update::ControlRequested => self.control_pending_request = true,
                 Update::Granted(granted) => self.set_control(granted),
+                Update::Released => open_picker |= self.confirm_release(),
                 Update::File(bytes) => {
                     self.incoming_file.get_or_insert(bytes);
                 }
                 Update::Error(message) => self.fail(message),
             }
         }
-        if let Some(frame) = self.session.as_mut().and_then(|s| s.screen.try_recv().ok()) {
-            self.handle_encoded_frame(ctx, &frame);
+        if open_picker && self.session.is_some() && !self.can_forward() {
+            self.dialog(select_file);
+        }
+        if let Some(frame) = self.session.as_ref().and_then(|s| s.screen.take()) {
+            let image = egui::ColorImage::from_rgba_unmultiplied(frame.size, &frame.rgba);
+            self.screen_texture =
+                Some(ctx.load_texture("remote_screen", image, egui::TextureOptions::LINEAR));
         }
         self.poll_dialog();
     }
@@ -237,6 +280,54 @@ impl App {
         {
             *control_active = granted;
             *control_requested = false;
+        }
+    }
+
+    fn can_forward(&self) -> bool {
+        self.release == Release::Idle
+            && self.dialog.is_none()
+            && matches!(
+                self.client_state,
+                ClientState::Connected {
+                    control_active: true,
+                    ..
+                }
+            )
+    }
+
+    fn release_control(&mut self, reason: Release) {
+        if !self.can_forward() {
+            return;
+        }
+        self.release = reason;
+        self.send(AppCommand::SendControl {
+            message: r#"{"type":"control_revoke"}"#.into(),
+        });
+    }
+
+    fn confirm_release(&mut self) -> bool {
+        let reason = std::mem::replace(&mut self.release, Release::Idle);
+        if reason == Release::Idle {
+            return false;
+        }
+        self.set_control(false);
+        reason == Release::ForPicker
+    }
+
+    fn choose_file(&mut self) {
+        if self.is_sending || self.dialog.is_some() || self.release != Release::Idle {
+            return;
+        }
+        match self.client_state {
+            ClientState::Connected {
+                control_active: true,
+                ..
+            } => self.release_control(Release::ForPicker),
+            ClientState::Connected {
+                control_requested: false,
+                ..
+            } => self.dialog(select_file),
+            _ => {}
         }
     }
 
@@ -316,53 +407,6 @@ impl App {
         } else if ui.button(T::deny(self.lang)).clicked() {
             self.incoming_file = None;
             self.send(AppCommand::FileHandled);
-        }
-    }
-
-    fn handle_encoded_frame(&mut self, ctx: &egui::Context, payload: &[u8]) {
-        if payload.len() < 8 {
-            return;
-        }
-        let _width = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        let _height = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-        let h264_data = &payload[8..];
-
-        // Lazy-init decoder
-        if self.h264_decoder.is_none() {
-            match openh264::decoder::Decoder::new() {
-                Ok(d) => self.h264_decoder = Some(d),
-                Err(e) => {
-                    warn!("[app] failed to create H.264 decoder: {}", e);
-                    return;
-                }
-            }
-        }
-
-        let decoder = self.h264_decoder.as_mut().unwrap();
-
-        // Decode — feed entire bitstream (may contain SPS+PPS+IDR or just P-slice)
-        match decoder.decode(h264_data) {
-            Ok(Some(yuv_frame)) => {
-                use openh264::formats::YUVSource;
-                let (w, h) = yuv_frame.dimensions();
-                const MAX_DIMENSION: usize = 8192;
-                if w > MAX_DIMENSION || h > MAX_DIMENSION {
-                    return;
-                }
-                let mut rgba = vec![0u8; w * h * 4];
-                yuv_frame.write_rgba8(&mut rgba);
-
-                let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                self.screen_texture = Some(ctx.load_texture(
-                    "remote_screen",
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!("[app] H.264 decode error: {}", e);
-            }
         }
     }
 }
@@ -511,10 +555,7 @@ impl eframe::App for App {
                     let action = client_view::render(ui, &self.client_state, &mut self.code_input, l);
 
                     // Display remote screen + capture input when control is active
-                    let is_control_active = matches!(
-                        self.client_state,
-                        ClientState::Connected { control_active: true, .. }
-                    );
+                    let is_control_active = self.can_forward();
 
                     if matches!(self.client_state, ClientState::Connected { .. }) {
                         if let Some(tex) = &self.screen_texture {
@@ -528,7 +569,7 @@ impl eframe::App for App {
                             ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
 
                             // Capture input on the screen area when control is active
-                            if is_control_active && self.dialog.is_none() {
+                            if is_control_active {
                                 ui.input(|i| {
                                     for event in &i.events {
                                         if let Some(msg)=self.remote_input.message(event,rect) {
@@ -568,6 +609,7 @@ impl eframe::App for App {
                             self.screen_texture = None;
                         }
                         client_view::ClientAction::RequestControl => {
+                            if self.release!=Release::Idle || self.dialog.is_some() {return;}
                             let msg = serde_json::json!({"type": "control_request"});
                             self.send(AppCommand::SendControl { message: msg.to_string() });
                             if let ClientState::Connected { host_id, audio_muted, .. } = &self.client_state {
@@ -579,19 +621,7 @@ impl eframe::App for App {
                                 };
                             }
                         }
-                        client_view::ClientAction::ReleaseControl => {
-                            self.remote_input=RemoteInput::default();
-                            let msg = serde_json::json!({"type": "control_revoke"});
-                            self.send(AppCommand::SendControl { message: msg.to_string() });
-                            if let ClientState::Connected { host_id, audio_muted, .. } = &self.client_state {
-                                self.client_state = ClientState::Connected {
-                                    host_id: host_id.clone(),
-                                    control_active: false,
-                                    control_requested: false,
-                                    audio_muted: *audio_muted,
-                                };
-                            }
-                        }
+                        client_view::ClientAction::ReleaseControl => self.release_control(Release::Manual),
                         client_view::ClientAction::ToggleAudio => {
                             if let ClientState::Connected { host_id, control_active, control_requested, audio_muted } = &self.client_state {
                                 let new_muted = !audio_muted;
@@ -604,9 +634,7 @@ impl eframe::App for App {
                                 self.send(AppCommand::SetAudioMuted { muted: new_muted });
                             }
                         }
-                        client_view::ClientAction::SendFile => {
-                            if !self.is_sending {self.dialog(select_file);}
-                        }
+                        client_view::ClientAction::SendFile => self.choose_file(),
                         client_view::ClientAction::None => {}
                     }
                 }

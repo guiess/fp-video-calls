@@ -55,26 +55,90 @@ fn pointer_requires_real_movement_and_shortcuts_do_not_duplicate_text() {
     }
 }
 
-#[test]
-fn screen_reassembly_drops_whole_frames_without_blocking_lifecycle() {
+#[tokio::test]
+async fn screen_reassembly_preserves_order_across_backpressure() {
     use crate::protocol::Frames;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut frames = Frames::default();
+    let reader = tokio::spawn(async move {
+        for frame in 0u8..100 {
+            let bytes: Vec<u8> = rx.recv().await.unwrap();
+            assert_eq!(bytes, vec![frame; 320]);
+        }
+    });
     for frame in 0u32..100 {
         for index in 0u32..80 {
             let packet = [
                 frame.to_le_bytes(),
                 index.to_le_bytes(),
                 80u32.to_le_bytes(),
-                [1; 4],
+                [frame as u8; 4],
             ]
             .concat();
-            frames.deliver(&packet, &tx).unwrap();
+            frames.deliver(&packet, &tx).await.unwrap();
         }
     }
-    assert_eq!(rx.try_recv().unwrap().len(), 320);
-    assert!(rx.try_recv().is_err());
-    assert!(frames.deliver(&[0; 12], &tx).is_err());
+    reader.await.unwrap();
+    assert!(frames.deliver(&[0; 12], &tx).await.is_err());
+    assert!(frames
+        .deliver(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1], &tx)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn paused_ui_receives_the_last_decoded_frame_without_a_future_keyframe() {
+    use crate::display::{decode_stream, LatestFrame};
+    use openh264::{
+        encoder::{Encoder, EncoderConfig, FrameType},
+        formats::YUVBuffer,
+        OpenH264API,
+    };
+    let latest = LatestFrame::default();
+    let output = latest.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let worker = tokio::task::spawn_blocking(move || decode_stream(rx, output));
+    let config = EncoderConfig::new()
+        .scene_change_detect(false)
+        .skip_frames(false);
+    let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).unwrap();
+    let mut reference = openh264::decoder::Decoder::new().unwrap();
+    let mut expected = vec![0; 64 * 64 * 4];
+    for level in [20, 40, 60, 80, 100, 120, 140, 160, 180, 200] {
+        let mut yuv = vec![128; 64 * 64 * 3 / 2];
+        yuv[..64 * 64].fill(level);
+        let bitstream = encoder.encode(&YUVBuffer::from_vec(yuv, 64, 64)).unwrap();
+        if level == 200 {
+            assert_eq!(bitstream.frame_type(), FrameType::P);
+        }
+        let encoded = bitstream.to_vec();
+        if let Some(frame) = reference.decode(&encoded).unwrap() {
+            frame.write_rgba8(&mut expected);
+        }
+        let mut packet = 64u32.to_le_bytes().repeat(2);
+        packet.extend(encoded);
+        tx.send(packet).await.unwrap();
+    }
+    drop(tx);
+    assert_eq!(worker.await.unwrap().unwrap(), 10);
+    let frame = latest.take().unwrap();
+    assert_eq!(frame.size, [64, 64]);
+    assert!(expected[0] > 140);
+    assert!(frame.rgba == expected);
+    assert!(latest.take().is_none());
+}
+
+#[test]
+fn invalid_screen_header_terminates_decode_without_publishing() {
+    use crate::display::{decode_stream, LatestFrame};
+    for packet in [vec![], vec![0; 8], vec![255; 8]] {
+        let latest = LatestFrame::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(packet).unwrap();
+        drop(tx);
+        assert!(decode_stream(rx, latest.clone()).is_err());
+        assert!(latest.take().is_none());
+    }
 }
 
 #[test]

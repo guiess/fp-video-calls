@@ -2,6 +2,7 @@ use crate::{
     app::AppCommand,
     capture::{self, CapturedFrame},
     codec::{self, AudioPlayer},
+    display::{decode_stream, LatestFrame},
     input::InputInjector,
     net::{
         peer::{PeerEvent, PeerManager},
@@ -56,6 +57,24 @@ async fn emergency_stop_does_not_depend_on_window_repaints() {
 }
 
 #[test]
+fn viewer_release_ack_is_sent_only_after_host_revocation() {
+    let (ui, mut events) = mpsc::channel(4);
+    let mut media = Media {
+        is_ready: true,
+        ..Default::default()
+    };
+    assert!(media.permission.request() && media.permission.grant());
+    let revoke = || PeerEvent::ControlMessage {
+        data: r#"{"type":"control_revoke"}"#.into(),
+    };
+    assert_eq!(media.handle(revoke(), &ui, true).unwrap(), Reply::Released);
+    assert!(!media.permission.is_granted());
+    assert!(matches!(events.try_recv(), Ok(Update::Granted(false))));
+    assert_eq!(media.handle(revoke(), &ui, false).unwrap(), Reply::None);
+    assert!(matches!(events.try_recv(), Ok(Update::Released)));
+}
+
+#[test]
 fn pending_file_stays_bound_to_first_approval_and_revoke_is_confirmed() {
     let mut media = Media::default();
     let (tx, mut rx) = mpsc::channel(4);
@@ -103,6 +122,12 @@ async fn file_deadline_is_per_progress_not_total_and_can_be_cancelled() {
     );
 }
 
+#[derive(Debug, PartialEq)]
+enum Reply {
+    None,
+    Released,
+}
+
 pub enum Update {
     Registered(String),
     Request(String),
@@ -110,6 +135,7 @@ pub enum Update {
     Joined(String),
     ControlRequested,
     Granted(bool),
+    Released,
     File(Vec<u8>),
     Sent,
     Error(&'static str),
@@ -119,7 +145,7 @@ pub enum Update {
 pub struct Session {
     pub commands: mpsc::Sender<AppCommand>,
     pub events: mpsc::Receiver<Update>,
-    pub screen: mpsc::Receiver<Vec<u8>>,
+    pub screen: LatestFrame,
     cancel: Option<oneshot::Sender<()>>,
     stopped: std::sync::mpsc::Receiver<()>,
 }
@@ -129,13 +155,12 @@ struct Attempt {
     code: Option<String>,
     commands: mpsc::Receiver<AppCommand>,
     ui: mpsc::Sender<Update>,
-    screen: mpsc::Sender<Vec<u8>>,
+    screen: LatestFrame,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.events.close();
-        self.screen.close();
         self.cancel.take();
         // Do not let process exit race the injection guard's release on the worker.
         let _ = self.stopped.recv_timeout(Duration::from_secs(1));
@@ -148,13 +173,13 @@ impl Session {
         let (ui, events) = mpsc::channel(CHANNEL_CAPACITY);
         let (stop, cancel) = oneshot::channel();
         let (finished, stopped) = std::sync::mpsc::sync_channel(1);
-        let (display, screen) = mpsc::channel(DISPLAY_FRAMES);
+        let screen = LatestFrame::default();
         let attempt = Attempt {
             server,
             code,
             commands: receiver,
             ui: ui.clone(),
-            screen: display,
+            screen: screen.clone(),
         };
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -294,7 +319,7 @@ impl Attempt {
 struct Channels<'a> {
     commands: &'a mut mpsc::Receiver<AppCommand>,
     ui: &'a mpsc::Sender<Update>,
-    screen: &'a mpsc::Sender<Vec<u8>>,
+    screen: &'a LatestFrame,
     peer: mpsc::Receiver<PeerEvent>,
     user: String,
 }
@@ -324,6 +349,11 @@ impl Link<'_> {
             self.signal(socket, offer).await?;
         }
         let (frames, frame_rx) = mpsc::channel(DISPLAY_FRAMES);
+        let (encoded, packets) = mpsc::channel(DISPLAY_FRAMES);
+        if !self.is_host {
+            let latest = channels.screen.clone();
+            tokio::task::spawn_blocking(move || decode_stream(packets, latest));
+        }
         let mut capture = Some(frames);
         let (files, incoming) = mpsc::channel(1);
         let transfers = self.transfers(incoming, channels.ui);
@@ -338,6 +368,7 @@ impl Link<'_> {
             tokio::select! {
                 _ = tokio::time::sleep_until(setup_deadline), if !media.is_ready => return Err("Peer setup timed out"),
                 _ = tokio::time::sleep_until(deadline) => return Err("Signaling lost"),
+                _ = encoded.closed(), if !self.is_host => return Err("Screen decoder failed"),
                 event = socket.next() => match event {
                     Event::Alive => deadline = Instant::now() + HEARTBEAT_LIMIT,
                     Event::Signal(signal) => timeout(SEND_LIMIT, self.receive(socket, signal)).await.map_err(|_| "Handshake stalled")??,
@@ -361,8 +392,14 @@ impl Link<'_> {
                         channels.ui.try_send(Update::Joined(channels.user.clone())).map_err(|_| "Display unavailable")?;
                     }
                     PeerEvent::LocalSignal { signal } => timeout(SEND_LIMIT, self.signal(socket, signal)).await.map_err(|_| "Signaling stalled")??,
-                    PeerEvent::ScreenData {data} if !self.is_host => media.frames.deliver(&data,channels.screen)?,
-                    _ => media.handle(event, channels.ui, self.is_host)?,
+                    PeerEvent::ScreenData {data} if !self.is_host => {
+                        timeout(SEND_LIMIT, media.frames.deliver(&data,&encoded)).await.map_err(|_| "Screen decoder stalled")??;
+                    }
+                    _ => {
+                        if media.handle(event, channels.ui, self.is_host)? == Reply::Released {
+                            timeout(SEND_LIMIT, self.acknowledge_release()).await.map_err(|_|"Control release stalled")??;
+                        }
+                    }
                 },
                 Some(chunk) = audio_rx.recv() => timeout(SEND_LIMIT, self.peer.send_audio(&chunk.data)).await
                     .map_err(|_| "Audio stalled")?.map_err(|_| "Audio failed")?,
@@ -386,6 +423,14 @@ impl Link<'_> {
             self.signal(socket, answer).await?;
         }
         Ok(())
+    }
+
+    async fn acknowledge_release(&self) -> Result<()> {
+        // This echo follows injector disposal on the same reliable, ordered control channel.
+        self.peer
+            .send_control(r#"{"type":"control_revoke"}"#)
+            .await
+            .map_err(|_| "Control release confirmation failed")
     }
 
     async fn permission(&self, granted: bool) -> Result<()> {
@@ -527,7 +572,13 @@ impl Media {
         Ok(())
     }
 
-    fn handle(&mut self, event: PeerEvent, ui: &mpsc::Sender<Update>, is_host: bool) -> Result<()> {
+    fn handle(
+        &mut self,
+        event: PeerEvent,
+        ui: &mpsc::Sender<Update>,
+        is_host: bool,
+    ) -> Result<Reply> {
+        let mut reply = Reply::None;
         let update = match event {
             PeerEvent::ConnectionState { state }
                 if matches!(state.as_str(), "Failed" | "Disconnected" | "Closed") =>
@@ -535,7 +586,11 @@ impl Media {
                 return Err("Peer disconnected")
             }
             PeerEvent::ControlMessage { data } if self.is_ready => {
-                self.control(ControlMessage::parse(&data)?, is_host)?
+                let message = ControlMessage::parse(&data)?;
+                if is_host && matches!(message, ControlMessage::ControlRevoke) {
+                    reply = Reply::Released;
+                }
+                self.control(message, is_host)?
             }
             PeerEvent::FileMessage { data } if is_host => self
                 .transfer
@@ -556,7 +611,7 @@ impl Media {
         if let Some(update) = update {
             ui.try_send(update).map_err(|_| "Display queue full")?;
         }
-        Ok(())
+        Ok(reply)
     }
 
     fn control(&mut self, message: ControlMessage, is_host: bool) -> Result<Option<Update>> {
@@ -569,11 +624,12 @@ impl Media {
                 self.decide(false)?;
                 Ok(Some(Update::Granted(false)))
             }
+            ControlRevoke => Ok(Some(Update::Released)),
             ControlGrant if !is_host => Ok(Some(Update::Granted(true))),
             ControlDeny if !is_host => Ok(Some(Update::Granted(false))),
             _ if is_host && self.permission.is_granted() => {
                 if let Some(input) = &mut self.input {
-                    input.handle(&message);
+                    input.handle(&message)?;
                 }
                 Ok(None)
             }

@@ -131,7 +131,7 @@ pub struct Transfer {
     bytes: Vec<u8>,
 }
 
-/// Ordered SCTP chunks stay off the lifecycle queue. Discard complete frames under backpressure.
+/// Preserve the ordered H.264 reference sequence even when the decoder is busy.
 #[derive(Default)]
 pub struct Frames {
     id: u32,
@@ -141,7 +141,7 @@ pub struct Frames {
 }
 
 impl Frames {
-    pub fn deliver(
+    pub async fn deliver(
         &mut self,
         packet: &[u8],
         screen: &tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -168,7 +168,10 @@ impl Frames {
         self.bytes.extend_from_slice(body);
         self.next += 1;
         if self.next == count {
-            let _ = screen.try_send(std::mem::take(&mut self.bytes));
+            screen
+                .send(std::mem::take(&mut self.bytes))
+                .await
+                .map_err(|_| "Screen decoder closed")?;
         }
         Ok(())
     }

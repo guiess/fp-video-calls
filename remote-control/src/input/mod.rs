@@ -1,7 +1,19 @@
 use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use tracing::info;
 
 use crate::protocol::{ControlMessage, MouseButton};
+
+#[test]
+fn pointer_mapping_refreshes_after_resize_and_rejects_unavailable_display() {
+    let dimensions = std::cell::Cell::new((1920, 1080));
+    let point = |x, y| map_point(|| Some(dimensions.get()), x, y);
+    assert_eq!(point(0.75, 0.5), Ok((1440, 540)));
+    dimensions.set((1280, 720));
+    assert_eq!(point(0.75, 0.5), Ok((960, 360)));
+    assert_eq!(point(1.0, 1.0), Ok((1279, 719)));
+    dimensions.set((0, 720));
+    assert!(point(0.5, 0.5).is_err());
+    assert!(map_point(|| None, 0.5, 0.5).is_err());
+}
 
 #[test]
 fn disposal_releases_only_held_inputs_once_in_reverse_order() {
@@ -103,41 +115,36 @@ impl<T: Output> Drop for Held<T> {
 /// Injects OS-level mouse and keyboard events using enigo.
 pub struct InputInjector {
     held: Held<Enigo>,
-    screen_width: i32,
-    screen_height: i32,
+}
+
+fn map_point(
+    display: impl FnOnce() -> Option<(i32, i32)>,
+    x: f64,
+    y: f64,
+) -> Result<(i32, i32), &'static str> {
+    let (width, height) = display()
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .ok_or("Display geometry unavailable")?;
+    let axis =
+        |fraction: f64, length: i32| ((fraction * f64::from(length)) as i32).clamp(0, length - 1);
+    Ok((axis(x, width), axis(y, height)))
 }
 
 impl InputInjector {
     pub fn new() -> Result<Self, &'static str> {
         let enigo = Enigo::new(&Settings::default()).map_err(|_| "Input unavailable")?;
-        let (w, h) = Self::get_screen_size();
-        info!("[input] injector ready, screen {}x{}", w, h);
         Ok(Self {
             held: Held::new(enigo),
-            screen_width: w,
-            screen_height: h,
         })
     }
 
-    fn get_screen_size() -> (i32, i32) {
-        #[cfg(target_os = "windows")]
-        unsafe {
-            let w = winapi::um::winuser::GetSystemMetrics(winapi::um::winuser::SM_CXSCREEN);
-            let h = winapi::um::winuser::GetSystemMetrics(winapi::um::winuser::SM_CYSCREEN);
-            if w > 0 && h > 0 {
-                return (w, h);
-            }
-        }
-        (1920, 1080)
-    }
-
-    fn to_screen_coords(&self, x: f64, y: f64) -> (i32, i32) {
-        let px = (x * self.screen_width as f64) as i32;
-        let py = (y * self.screen_height as f64) as i32;
-        (
-            px.clamp(0, self.screen_width - 1),
-            py.clamp(0, self.screen_height - 1),
-        )
+    fn move_pointer(&mut self, x: f64, y: f64) -> Result<(), &'static str> {
+        // DXGI may recover at a new resolution without a change in control permissions.
+        let (px, py) = map_point(|| self.held.device.main_display().ok(), x, y)?;
+        self.held
+            .device
+            .move_mouse(px, py, Coordinate::Abs)
+            .map_err(|_| "Pointer positioning failed")
     }
 
     fn to_enigo_button(button: &MouseButton) -> Button {
@@ -149,27 +156,23 @@ impl InputInjector {
     }
 
     /// Handle a control message by injecting the appropriate OS input.
-    pub fn handle(&mut self, msg: &ControlMessage) {
+    pub fn handle(&mut self, msg: &ControlMessage) -> Result<(), &'static str> {
         match msg {
             ControlMessage::MouseMove { x, y } => {
-                let (px, py) = self.to_screen_coords(*x, *y);
-                let _ = self.held.device.move_mouse(px, py, Coordinate::Abs);
+                self.move_pointer(*x, *y)?;
             }
             ControlMessage::MouseDown { x, y, button } => {
-                let (px, py) = self.to_screen_coords(*x, *y);
-                let _ = self.held.device.move_mouse(px, py, Coordinate::Abs);
+                self.move_pointer(*x, *y)?;
                 self.held
                     .press(Pressed::Button(Self::to_enigo_button(button)));
             }
             ControlMessage::MouseUp { x, y, button } => {
-                let (px, py) = self.to_screen_coords(*x, *y);
-                let _ = self.held.device.move_mouse(px, py, Coordinate::Abs);
+                self.move_pointer(*x, *y)?;
                 self.held
                     .release(Pressed::Button(Self::to_enigo_button(button)));
             }
             ControlMessage::Scroll { x, y, dx, dy } => {
-                let (px, py) = self.to_screen_coords(*x, *y);
-                let _ = self.held.device.move_mouse(px, py, Coordinate::Abs);
+                self.move_pointer(*x, *y)?;
                 if dy.abs() > 0.0 {
                     let _ = self.held.device.scroll(*dy as i32, enigo::Axis::Vertical);
                 }
@@ -181,7 +184,9 @@ impl InputInjector {
                 let _ = self.held.device.text(text);
             }
             ControlMessage::KeyDown { key, modifiers } => {
-                let Some(k) = Self::map_key(key) else { return };
+                let Some(k) = Self::map_key(key) else {
+                    return Ok(());
+                };
                 for (down, modifier) in [
                     (modifiers.ctrl, Key::Control),
                     (modifiers.shift, Key::Shift),
@@ -195,7 +200,9 @@ impl InputInjector {
                 self.held.press(Pressed::Key(k));
             }
             ControlMessage::KeyUp { key } => {
-                let Some(k) = Self::map_key(key) else { return };
+                let Some(k) = Self::map_key(key) else {
+                    return Ok(());
+                };
                 self.held.release(Pressed::Key(k));
                 for modifier in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
                     self.held.release(Pressed::Key(modifier));
@@ -203,6 +210,7 @@ impl InputInjector {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn map_key(key: &str) -> Option<Key> {

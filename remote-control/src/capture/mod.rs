@@ -157,7 +157,7 @@ impl Capture {
             Err(_) => return Err(Failure::Lost),
         };
         let yuv = self.geometry.convert(&frame)?;
-        // Periodic keyframes recover after the viewer discards frames under pressure.
+        // Bound the length of a prediction chain independently of presentation speed.
         if self.sent > 0 && self.sent % KEYFRAME_INTERVAL == 0 {
             self.encoder.force_intra_frame();
         }
