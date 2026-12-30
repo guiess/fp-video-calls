@@ -25,6 +25,8 @@ pub enum ControlMessage {
     Scroll { x: f64, y: f64, dx: f64, dy: f64 },
 
     // --- Keyboard ---
+    #[serde(rename = "text")]
+    Text { text: String },
     #[serde(rename = "key_down")]
     KeyDown { key: String, modifiers: Modifiers },
     #[serde(rename = "key_up")]
@@ -77,6 +79,9 @@ impl ControlMessage {
             Self::Scroll { x, y, dx, dy } => {
                 point(x, y) && dx.abs() <= MAX_SCROLL && dy.abs() <= MAX_SCROLL
             }
+            Self::Text { text } => {
+                (1..=128).contains(&text.len()) && !text.chars().any(char::is_control)
+            }
             Self::KeyUp { key } | Self::KeyDown { key, .. } => {
                 (1..=32).contains(&key.len()) && !key.chars().any(char::is_control)
             }
@@ -124,6 +129,49 @@ impl Permission {
 pub struct Transfer {
     size: usize,
     bytes: Vec<u8>,
+}
+
+/// Ordered SCTP chunks stay off the lifecycle queue. Discard complete frames under backpressure.
+#[derive(Default)]
+pub struct Frames {
+    id: u32,
+    next: usize,
+    count: usize,
+    bytes: Vec<u8>,
+}
+
+impl Frames {
+    pub fn deliver(
+        &mut self,
+        packet: &[u8],
+        screen: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), &'static str> {
+        let Some((header, body)) = packet.split_at_checked(12) else {
+            return Err("Short screen header");
+        };
+        let number =
+            |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+        let (id, index, count) = (number(0), number(4) as usize, number(8) as usize);
+        if !valid_chunk(index, count, body.len()) {
+            return Err("Invalid screen chunk");
+        }
+        if index == 0 {
+            *self = Self {
+                id,
+                count,
+                ..Self::default()
+            };
+        }
+        if (id, index, count) != (self.id, self.next, self.count) {
+            return Err("Unexpected screen chunk");
+        }
+        self.bytes.extend_from_slice(body);
+        self.next += 1;
+        if self.next == count {
+            let _ = screen.try_send(std::mem::take(&mut self.bytes));
+        }
+        Ok(())
+    }
 }
 
 impl Transfer {

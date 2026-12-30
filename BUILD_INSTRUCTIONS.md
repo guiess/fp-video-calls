@@ -206,13 +206,28 @@ required; UUID labels do not authenticate identity. Use non-sensitive test data.
 1. Share the nine-digit code privately. Compare the eight-character request ID
    over a trusted channel. Deny once and verify no screen or audio starts.
 2. Generate a new code. Approve only the expected viewer for screen and system
-   audio. Test input denial, separate approval, revoke and stop. Reconnects must
-   start fresh. Test file receipt only with harmless data: up to 4 MiB, explicit
-   local save to a new path while control is off. No automatic clipboard writes.
+   audio. Check the host sharing indicator, test input denial and grant, then
+   revoke during a drag. Stop with **Esc** in the host window, or hold
+   **Ctrl+Alt+F10** on the Windows host even when the app is minimized.
+   Reconnects must start fresh. Test a harmless nonempty file up to 4 MiB.
+   Only one file awaits approval; additional arrivals are discarded until
+   resolved. Save to a new path after the host confirms control is off. An
+   oversized local selection should show an error without ending the session.
 3. Both peers must be built from this candidate. Older v1.1.0 binaries lack
    protocol-v2 consent and are intentionally incompatible. Check the source SHA,
    not just the Cargo version. `/api/turn` returns `urls`, `username` and
-   `credential`; STUN-only fallback does **not** verify relay reachability.
+   `credential`. The locked Rust ICE implementation supports only `turn:` over
+   UDP, not TURN/TCP or `turns:`. Unsupported-only relay lists report an error.
+   STUN-only fallback when credentials are unavailable does **not** verify relay
+   reachability. Test the UDP relay separately on an authorized network.
+
+**Network privacy:** after approval, even with a loopback signaling server, both
+desktops use Google's external `stun.l.google.com:19302` for ICE discovery.
+Google can see source IP, port and request timing. ICE may expose network
+addresses to the peer; TURN operators see connection metadata and relay
+encrypted traffic. The sharing indicator covers the screen and system audio;
+viewer mute affects playback only. The automated two-peer test uses local
+synthetic data and no external ICE servers.
 
 ## Android
 

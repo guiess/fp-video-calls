@@ -40,7 +40,7 @@
                         <Shortcut Id="AppShortcut"
                             Name="FP Remote Control"
                             Description="Remote desktop control"
-                            Target="[INSTALLFOLDER]fp-remote-control.exe"
+                            Target="[#exe]"
                             WorkingDirectory="INSTALLFOLDER" />
                         <RemoveFolder Id="RemoveShortcutFolder" On="uninstall" />
                         <RegistryValue Root="HKCU" Key="Software\FPRemoteControl" Name="installed" Type="integer" Value="1" KeyPath="yes" />

@@ -5,6 +5,61 @@ use crate::i18n::{Lang, T};
 use crate::session::{Session, Update};
 use crate::ui::client_view::{self, ClientState};
 use crate::ui::host_view::{self, HostState};
+use crate::ui::remote_input::RemoteInput;
+use std::{path::PathBuf, sync::mpsc};
+
+enum DialogResult {
+    Cancelled,
+    Selected(Vec<u8>),
+    Save(PathBuf),
+    Saved,
+    Failed(&'static str),
+}
+
+#[test]
+fn picker_failure_is_nonfatal_and_pending_control_blocks_save() {
+    let mut app = App::new();
+    app.mode = Mode::Client;
+    app.join("peer".into());
+    let (tx, rx) = mpsc::channel();
+    app.dialog = Some(rx);
+    tx.send(DialogResult::Failed("Select a nonempty file up to 4 MiB"))
+        .unwrap();
+    app.poll_dialog();
+    assert!(matches!(app.client_state, ClientState::Connected { .. }));
+    assert!(app.notice.is_some() && !app.is_sending);
+    app.mode = Mode::Host;
+    app.join("peer".into());
+    app.changing_control = true;
+    assert!(!app.can_save());
+    app.set_control(true);
+    assert!(!app.can_save());
+    app.changing_control = true;
+    assert!(!app.can_save());
+    app.set_control(false);
+    assert!(app.can_save());
+}
+
+fn select_file() -> DialogResult {
+    let Some(path) = rfd::FileDialog::new().pick_file() else {
+        return DialogResult::Cancelled;
+    };
+    let result = std::fs::File::open(path)
+        .map_err(|_| "Cannot open file")
+        .and_then(crate::session::read_selection);
+    match result {
+        Ok(bytes) => DialogResult::Selected(bytes),
+        Err(message) => DialogResult::Failed(message),
+    }
+}
+
+fn save_file(path: PathBuf, bytes: Vec<u8>) -> DialogResult {
+    use std::io::Write;
+    match std::fs::File::create_new(path).and_then(|mut file| file.write_all(&bytes)) {
+        Ok(()) => DialogResult::Saved,
+        Err(_) => DialogResult::Failed("Cannot save file; choose a new filename"),
+    }
+}
 
 /// Top-level app mode.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,9 +88,8 @@ pub enum AppCommand {
         granted: bool,
     },
     /// Send a file to the remote peer
-    SendFile {
-        path: String,
-    },
+    SendFile(Vec<u8>),
+    FileHandled,
     /// Mute/unmute audio playback
     SetAudioMuted {
         muted: bool,
@@ -51,15 +105,15 @@ pub struct App {
     server_url: String,
     session: Option<Session>,
     incoming_file: Option<Vec<u8>>,
+    dialog: Option<mpsc::Receiver<DialogResult>>,
+    notice: Option<&'static str>,
+    is_sending: bool,
+    changing_control: bool,
+    remote_input: RemoteInput,
 
     // Screen rendering (viewer side)
     screen_texture: Option<egui::TextureHandle>,
     h264_decoder: Option<openh264::decoder::Decoder>,
-    // Chunk reassembly for incoming screen frames
-    pending_frame_id: u32,
-    pending_chunks: Vec<Option<Vec<u8>>>,
-    pending_total: usize,
-    pending_received: usize,
 
     // Control state
     control_pending_request: bool, // host: viewer requested control, waiting for approval
@@ -78,10 +132,11 @@ impl App {
             incoming_file: None,
             screen_texture: None,
             h264_decoder: None,
-            pending_frame_id: 0,
-            pending_chunks: Vec::new(),
-            pending_total: 0,
-            pending_received: 0,
+            dialog: None,
+            notice: None,
+            is_sending: false,
+            changing_control: false,
+            remote_input: RemoteInput::default(),
             control_pending_request: false,
         }
     }
@@ -100,9 +155,11 @@ impl App {
         self.incoming_file = None;
         self.screen_texture = None;
         self.h264_decoder = None;
-        self.pending_chunks.clear();
-        self.pending_total = 0;
-        self.pending_received = 0;
+        self.dialog = None;
+        self.notice = None;
+        self.is_sending = false;
+        self.changing_control = false;
+        self.remote_input = RemoteInput::default();
         self.code_input.clear();
     }
 
@@ -118,13 +175,19 @@ impl App {
                 Update::Request(id) => self.host_state = HostState::Request(id),
                 Update::Pending(id) => self.client_state = ClientState::Pending(id),
                 Update::Joined(id) => self.join(id),
-                Update::Frame(data) => self.handle_encoded_frame(ctx, &data),
+                Update::Sent => self.is_sending = false,
                 Update::ControlRequested => self.control_pending_request = true,
                 Update::Granted(granted) => self.set_control(granted),
-                Update::File(bytes) => self.incoming_file = Some(bytes),
+                Update::File(bytes) => {
+                    self.incoming_file.get_or_insert(bytes);
+                }
                 Update::Error(message) => self.fail(message),
             }
         }
+        if let Some(frame) = self.session.as_mut().and_then(|s| s.screen.try_recv().ok()) {
+            self.handle_encoded_frame(ctx, &frame);
+        }
+        self.poll_dialog();
     }
 
     fn fail(&mut self, message: &str) {
@@ -157,6 +220,8 @@ impl App {
     }
 
     fn set_control(&mut self, granted: bool) {
+        self.changing_control = false;
+        self.remote_input = RemoteInput::default();
         self.control_pending_request = false;
         if let HostState::Connected {
             control_granted, ..
@@ -175,14 +240,61 @@ impl App {
         }
     }
 
-    fn file_prompt(&mut self, ui: &mut egui::Ui) {
-        if !matches!(
-            self.host_state,
-            HostState::Connected {
-                control_granted: false,
-                ..
+    fn dialog(&mut self, task: impl FnOnce() -> DialogResult + Send + 'static) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.notice = None;
+        let (tx, rx) = mpsc::channel();
+        self.dialog = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(task());
+        });
+    }
+
+    fn poll_dialog(&mut self) {
+        let Some(rx) = &self.dialog else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => DialogResult::Failed("File dialog unavailable"),
+        };
+        self.dialog = None;
+        match result {
+            DialogResult::Selected(bytes) => {
+                self.is_sending = true;
+                self.send(AppCommand::SendFile(bytes));
             }
-        ) {
+            DialogResult::Save(path) if self.can_save() => {
+                if let Some(bytes) = self.incoming_file.take() {
+                    self.dialog(move || save_file(path, bytes));
+                }
+            }
+            DialogResult::Saved => self.send(AppCommand::FileHandled),
+            DialogResult::Failed(message) => {
+                self.notice = Some(message);
+                if self.mode == Mode::Host && self.incoming_file.is_none() {
+                    self.send(AppCommand::FileHandled);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        self.dialog.is_none()
+            && !self.changing_control
+            && matches!(
+                self.host_state,
+                HostState::Connected {
+                    control_granted: false,
+                    ..
+                }
+            )
+    }
+
+    fn file_prompt(&mut self, ui: &mut egui::Ui) {
+        if !self.can_save() {
             return;
         }
         let Some(bytes) = &self.incoming_file else {
@@ -194,68 +306,20 @@ impl App {
             bytes.len()
         ));
         if ui.button(T::allow(self.lang)).clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name("transfer.bin")
-                .save_file()
-            {
-                use std::io::Write;
-                if std::fs::File::create_new(path)
-                    .and_then(|mut file| file.write_all(bytes))
-                    .is_err()
-                {
-                    self.fail("Cannot save file; choose a new filename");
-                }
-            }
-            self.incoming_file = None;
+            self.dialog(|| {
+                rfd::FileDialog::new()
+                    .set_file_name("transfer.bin")
+                    .save_file()
+                    .map(DialogResult::Save)
+                    .unwrap_or(DialogResult::Cancelled)
+            });
         } else if ui.button(T::deny(self.lang)).clicked() {
             self.incoming_file = None;
+            self.send(AppCommand::FileHandled);
         }
     }
 
-    /// Handle an incoming screen data chunk — reassemble, then H.264 decode.
-    fn handle_encoded_frame(&mut self, ctx: &egui::Context, data: &[u8]) {
-        if data.len() < 12 {
-            return;
-        }
-
-        let frame_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        let chunk_idx = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        let num_chunks = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-        let chunk_data = &data[12..];
-        if !crate::protocol::valid_chunk(chunk_idx, num_chunks, chunk_data.len()) {
-            return;
-        }
-
-        // New frame — reset assembly
-        if frame_id != self.pending_frame_id || self.pending_chunks.is_empty() {
-            self.pending_frame_id = frame_id;
-            self.pending_chunks = vec![None; num_chunks];
-            self.pending_total = num_chunks;
-            self.pending_received = 0;
-        }
-
-        if num_chunks != self.pending_total {
-            return;
-        }
-        if self.pending_chunks[chunk_idx].is_none() {
-            self.pending_chunks[chunk_idx] = Some(chunk_data.to_vec());
-            self.pending_received += 1;
-        }
-
-        if self.pending_received < self.pending_total {
-            return;
-        }
-
-        // All chunks received — reassemble
-        let mut payload = Vec::new();
-        for chunk in &self.pending_chunks {
-            if let Some(c) = chunk {
-                payload.extend_from_slice(c);
-            }
-        }
-        self.pending_chunks.clear();
-        self.pending_received = 0;
-
+    fn handle_encoded_frame(&mut self, ctx: &egui::Context, payload: &[u8]) {
         if payload.len() < 8 {
             return;
         }
@@ -307,11 +371,20 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Poll signaling events
         self.poll_events(ctx);
+        if self.mode == Mode::Host
+            && self.session.is_some()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.stop();
+            self.host_state = HostState::Idle;
+            self.mode = Mode::Home;
+        }
 
         // Request repaint to keep polling
         ctx.request_repaint();
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(message)=self.notice {ui.label(message);}
             match self.mode {
                 Mode::Home => {
                     let l = self.lang;
@@ -383,22 +456,18 @@ impl eframe::App for App {
                     }
 
                     // Control approval prompt
-                    if self.control_pending_request {
+                    if self.control_pending_request && self.dialog.is_none() && !self.changing_control {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(T::viewer_requests_control(l)).color(egui::Color32::from_rgb(234, 179, 8)).strong());
                             if ui.button(T::allow(l)).clicked() {
                                 self.control_pending_request = false;
+                                self.changing_control=true;
                                 self.send(AppCommand::GrantControl { granted: true });
-                                if let HostState::Connected { viewer_id, .. } = &self.host_state {
-                                    self.host_state = HostState::Connected {
-                                        viewer_id: viewer_id.clone(),
-                                        control_granted: true,
-                                    };
-                                }
                             }
                             if ui.button(T::deny(l)).clicked() {
                                 self.control_pending_request = false;
+                                self.changing_control=true;
                                 self.send(AppCommand::GrantControl { granted: false });
                             }
                         });
@@ -420,13 +489,9 @@ impl eframe::App for App {
                             self.mode = Mode::Home;
                         }
                         host_view::HostAction::ToggleControl => {
-                            if let HostState::Connected { viewer_id, control_granted } = &self.host_state {
-                                let new_granted = !control_granted;
-                                self.host_state = HostState::Connected {
-                                    viewer_id: viewer_id.clone(),
-                                    control_granted: new_granted,
-                                };
-                                self.send(AppCommand::GrantControl { granted: new_granted });
+                            if !self.changing_control {
+                                self.changing_control=true;
+                                self.send(AppCommand::GrantControl { granted: false });
                             }
                         }
                         host_view::HostAction::None => {}
@@ -459,40 +524,16 @@ impl eframe::App for App {
                             let scale = (available.x / tex_size.x).min(available.y / tex_size.y);
                             let display_size = egui::vec2(tex_size.x * scale, tex_size.y * scale);
 
-                            let (rect, response) = ui.allocate_exact_size(display_size, egui::Sense::click_and_drag());
+                            let (rect, _) = ui.allocate_exact_size(display_size, egui::Sense::click_and_drag());
                             ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
 
                             // Capture input on the screen area when control is active
-                            if is_control_active {
-                                // Mouse position — works during both hover and drag
-                                let pointer_pos = response.interact_pointer_pos().or(response.hover_pos());
-                                if let Some(pos) = pointer_pos {
-                                    let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64;
-                                    let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0) as f64;
-
-                                    // Mouse move
-                                    let msg = serde_json::json!({"type": "mouse_move", "x": nx, "y": ny});
-                                    self.send(AppCommand::SendControl { message: msg.to_string() });
-                                }
-
-                                // Mouse button press/release — use raw pointer events
-                                // so press and release are sent independently (enables drag)
+                            if is_control_active && self.dialog.is_none() {
                                 ui.input(|i| {
                                     for event in &i.events {
-                                        if let egui::Event::PointerButton { pos, button, pressed, .. } = event {
-                                            let btn_str = match button {
-                                                egui::PointerButton::Primary => "left",
-                                                egui::PointerButton::Secondary => "right",
-                                                egui::PointerButton::Middle => "middle",
-                                                _ => "",
-                                            };
-                                            // Press must be inside rect; release is always sent
-                                            if !btn_str.is_empty() && (rect.contains(*pos) || !*pressed) {
-                                                let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64;
-                                                let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0) as f64;
-                                                let event_type = if *pressed { "mouse_down" } else { "mouse_up" };
-                                                let msg = serde_json::json!({"type": event_type, "x": nx, "y": ny, "button": btn_str});
-                                                self.send(AppCommand::SendControl { message: msg.to_string() });
+                                        if let Some(msg)=self.remote_input.message(event,rect) {
+                                            if let Ok(message)=serde_json::to_string(&msg) {
+                                                self.send(AppCommand::SendControl {message});
                                             }
                                         }
                                     }
@@ -511,42 +552,6 @@ impl eframe::App for App {
                                     }
                                 }
 
-                                // Keyboard
-                                ui.input(|i| {
-                                    for event in &i.events {
-                                        match event {
-                                            egui::Event::Key { key, pressed, modifiers, .. } => {
-                                                let key_str = format!("{:?}", key);
-                                                if *pressed {
-                                                    let msg = serde_json::json!({
-                                                        "type": "key_down",
-                                                        "key": key_str,
-                                                        "modifiers": {
-                                                            "ctrl": modifiers.ctrl,
-                                                            "shift": modifiers.shift,
-                                                            "alt": modifiers.alt,
-                                                            "meta": modifiers.mac_cmd || modifiers.command
-                                                        }
-                                                    });
-                                                    self.send(AppCommand::SendControl { message: msg.to_string() });
-                                                } else {
-                                                    let msg = serde_json::json!({"type": "key_up", "key": key_str});
-                                                    self.send(AppCommand::SendControl { message: msg.to_string() });
-                                                }
-                                            }
-                                            egui::Event::Text(text) => {
-                                                for ch in text.chars() {
-                                                    let s = ch.to_string();
-                                                    let msg = serde_json::json!({"type": "key_down", "key": s, "modifiers": {"ctrl": false, "shift": false, "alt": false, "meta": false}});
-                                                    self.send(AppCommand::SendControl { message: msg.to_string() });
-                                                    let msg = serde_json::json!({"type": "key_up", "key": s});
-                                                    self.send(AppCommand::SendControl { message: msg.to_string() });
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                });
                             }
                         }
                     }
@@ -575,6 +580,7 @@ impl eframe::App for App {
                             }
                         }
                         client_view::ClientAction::ReleaseControl => {
+                            self.remote_input=RemoteInput::default();
                             let msg = serde_json::json!({"type": "control_revoke"});
                             self.send(AppCommand::SendControl { message: msg.to_string() });
                             if let ClientState::Connected { host_id, audio_muted, .. } = &self.client_state {
@@ -599,11 +605,7 @@ impl eframe::App for App {
                             }
                         }
                         client_view::ClientAction::SendFile => {
-                            if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                self.send(AppCommand::SendFile {
-                                    path: path.to_string_lossy().to_string(),
-                                });
-                            }
+                            if !self.is_sending {self.dialog(select_file);}
                         }
                         client_view::ClientAction::None => {}
                     }

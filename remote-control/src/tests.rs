@@ -4,6 +4,90 @@ use crate::protocol::{valid_chunk, ControlMessage};
 use serde_json::json;
 
 #[test]
+fn pointer_requires_real_movement_and_shortcuts_do_not_duplicate_text() {
+    use crate::ui::remote_input::RemoteInput;
+    use egui::{pos2, Event, Key, Modifiers, Rect};
+    let rect = Rect::from_min_max(pos2(0., 0.), pos2(100., 100.));
+    let mut input = RemoteInput::default();
+    let moved = Event::PointerMoved(pos2(25., 75.));
+    assert!(matches!(
+        input.message(&moved, rect),
+        Some(ControlMessage::MouseMove { x: 0.25, y: 0.75 })
+    ));
+    assert!(input.message(&moved, rect).is_none());
+    let key = |pressed, modifiers| Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    assert!(input.message(&key(true, Modifiers::NONE), rect).is_none());
+    assert!(
+        matches!(input.message(&Event::Text("a".into()),rect),Some(ControlMessage::Text{text}) if text=="a")
+    );
+    assert!(input.message(&key(false, Modifiers::NONE), rect).is_none());
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let Some(ControlMessage::KeyDown { modifiers, .. }) = input.message(&key(true, ctrl), rect)
+    else {
+        panic!("missing shortcut")
+    };
+    assert!(modifiers.ctrl && !modifiers.meta);
+    assert!(input.message(&Event::Text("a".into()), rect).is_none());
+    assert!(matches!(
+        input.message(&key(false, Modifiers::NONE), rect),
+        Some(ControlMessage::KeyUp { .. })
+    ));
+    let punctuation = Event::Key {
+        key: Key::Comma,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(input.message(&punctuation, rect).is_none());
+    for text in ["", "\0", "\n", &"a".repeat(129)] {
+        assert!(ControlMessage::parse(&json!({"type":"text","text":text}).to_string()).is_err());
+    }
+}
+
+#[test]
+fn screen_reassembly_drops_whole_frames_without_blocking_lifecycle() {
+    use crate::protocol::Frames;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut frames = Frames::default();
+    for frame in 0u32..100 {
+        for index in 0u32..80 {
+            let packet = [
+                frame.to_le_bytes(),
+                index.to_le_bytes(),
+                80u32.to_le_bytes(),
+                [1; 4],
+            ]
+            .concat();
+            frames.deliver(&packet, &tx).unwrap();
+        }
+    }
+    assert_eq!(rx.try_recv().unwrap().len(), 320);
+    assert!(rx.try_recv().is_err());
+    assert!(frames.deliver(&[0; 12], &tx).is_err());
+}
+
+#[test]
+fn local_file_selection_is_bounded_before_sending() {
+    use crate::protocol::MAX_FILE;
+    use crate::session::read_selection;
+    for len in [0, 1, MAX_FILE, MAX_FILE + 1] {
+        let result = read_selection(std::io::Cursor::new(vec![1u8; len]));
+        assert_eq!(result.is_ok(), (1..=MAX_FILE).contains(&len));
+    }
+}
+
+#[test]
 fn host_consent_is_local_single_use_and_request_bound() {
     let mut host = Pairing::default();
     assert!(!host.join("first"));
@@ -52,7 +136,7 @@ fn turn_accepts_current_endpoint_response() {
     ];
     let payload = json!({"urls":urls,"username":"123:rc-user","credential":"example","ttl":3600});
     let ice = parse_turn(&payload).unwrap();
-    assert_eq!(ice.urls, urls);
+    assert_eq!(ice.urls, [urls[1]]);
     assert_eq!(ice.username, "123:rc-user");
     assert_eq!(ice.credential, "example");
 }
@@ -69,12 +153,28 @@ fn turn_rejects_incomplete_oversized_or_mixed_credentials() {
     ] {
         assert!(parse_turn(&json!({"urls":urls,"username":"u","credential":"p"})).is_err());
     }
+
     for credential in [json!(""), json!(null), json!("x".repeat(513)), json!("a\n")] {
         assert!(
             parse_turn(&json!({"urls":["turn:a"],"username":"u","credential":credential})).is_err()
         );
     }
     assert!(parse_turn(&json!({"iceServers":[]})).is_err());
+}
+
+#[test]
+fn unsupported_only_turn_is_explicit() {
+    for url in [
+        "turns:relay:5349?transport=tcp",
+        "turn:relay?transport=tcp",
+        "turns:relay",
+    ] {
+        let payload = json!({"urls":[url],"username":"user","credential":"credential"});
+        assert_eq!(
+            parse_turn(&payload).unwrap_err(),
+            "TURN requires a plain UDP relay"
+        );
+    }
 }
 
 #[test]
@@ -169,10 +269,15 @@ async fn socket_io_interop() {
             import { Server } from 'socket.io';
             import { createServer } from 'node:http';
             import { createRemoteControl } from './remote-control.js';
-            const http = createServer();
+            const http = createServer((req,res) => {
+                if (!req.url.startsWith('/api/turn?userId=rc-')) return res.writeHead(404).end();
+                res.setHeader('Content-Type','application/json');
+                res.end(JSON.stringify({urls:['turn:127.0.0.1:3478?transport=udp',
+                    'turns:127.0.0.1:5349?transport=tcp'],username:'synthetic',credential:'fixture'}));
+            });
             new Server(http).on('connection', createRemoteControl());
             http.listen(0, '127.0.0.1', () => console.log(http.address().port));
-            setTimeout(() => process.exit(1), 20000);
+            setTimeout(() => process.exit(1), 45000);
         "#,
             ])
             .stdout(Stdio::piped())
@@ -184,16 +289,15 @@ async fn socket_io_interop() {
         .read_line(&mut port)
         .unwrap();
     let url = format!("http://127.0.0.1:{}", port.trim().parse::<u16>().unwrap());
-    tokio::time::timeout(Duration::from_secs(15), negotiate(&url))
+    tokio::time::timeout(Duration::from_secs(40), negotiate(&url))
         .await
         .unwrap();
 }
 
 async fn negotiate(url: &str) {
-    use crate::net::{
-        peer::PeerManager,
-        signaling::{Event, Signaling},
-    };
+    use crate::net::signaling::{Event, Signaling};
+    let servers = crate::net::turn::servers(url).await.unwrap();
+    assert_eq!(servers[1].urls, ["turn:127.0.0.1:3478?transport=udp"]);
     let mut host = Signaling::connect(url).await.unwrap();
     assert!(matches!(host.next().await, Event::Open));
     host.begin(None).await.unwrap();
@@ -212,26 +316,135 @@ async fn negotiate(url: &str) {
         .unwrap();
     assert!(matches!(viewer.next().await, Event::Joined{id,..} if id == request));
     assert!(matches!(host.next().await, Event::Joined{id,..} if id == request));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let peer = PeerManager::new(vec![], tx, true).await.unwrap();
-    let offer = peer.create_offer().await.unwrap();
-    host.send("rc_signal", json!({"code":code,"signal":offer}))
-        .await
-        .unwrap();
-    assert!(matches!(viewer.next().await, Event::Signal(s) if s == offer));
-    while let Some(event) = rx.recv().await {
-        if let crate::net::peer::PeerEvent::LocalSignal { signal } = event {
-            host.send("rc_signal", json!({"code":code,"signal":signal}))
-                .await
-                .unwrap();
-            assert!(matches!(viewer.next().await, Event::Signal(s) if s == signal));
-            break;
+    let mut host = Endpoint::new(host, true).await;
+    let mut viewer = Endpoint::new(viewer, false).await;
+    let offer = host.peer.create_offer().await.unwrap();
+    let answer = host.relay(&mut viewer, (&code, offer)).await.unwrap();
+    assert_eq!(answer["type"], "answer");
+    assert!(viewer.relay(&mut host, (&code, answer)).await.is_none());
+    while !host.ready() || !viewer.ready() {
+        tokio::select! {
+            Some(event)=host.events.recv()=>host.progress(event,(&code,&mut viewer)).await,
+            Some(event)=viewer.events.recv()=>viewer.progress(event,(&code,&mut host)).await,
         }
     }
-    peer.close().await;
-    viewer.close().await;
+    exchange(&mut host, &mut viewer).await;
+    viewer.peer.close().await;
+    viewer.socket.close().await;
     assert!(matches!(host.next().await, Event::Closed));
-    host.close().await;
+    host.peer.close().await;
+    host.socket.close().await;
+}
+
+use crate::net::{
+    peer::{PeerEvent, PeerManager, Readiness},
+    signaling::{Event, Signaling},
+};
+
+struct Endpoint {
+    peer: PeerManager,
+    socket: Signaling,
+    events: tokio::sync::mpsc::Receiver<PeerEvent>,
+    channels: Readiness,
+    is_open: bool,
+    has_ice: bool,
+}
+
+impl Endpoint {
+    async fn new(socket: Signaling, host: bool) -> Self {
+        let (tx, events) = tokio::sync::mpsc::channel(64);
+        let peer = PeerManager::new(vec![], tx, host).await.unwrap();
+        Self {
+            peer,
+            socket,
+            events,
+            channels: Readiness::default(),
+            is_open: false,
+            has_ice: false,
+        }
+    }
+    fn ready(&self) -> bool {
+        self.is_open && self.has_ice
+    }
+    async fn next(&mut self) -> Event {
+        loop {
+            match self.socket.next().await {
+                Event::Alive => continue,
+                event => return event,
+            }
+        }
+    }
+    async fn relay(
+        &self,
+        other: &mut Self,
+        (code, signal): (&str, serde_json::Value),
+    ) -> Option<serde_json::Value> {
+        self.socket
+            .send("rc_signal", json!({"code":code,"signal":signal}))
+            .await
+            .unwrap();
+        let Event::Signal(incoming) = other.next().await else {
+            panic!("signal relay failed")
+        };
+        assert!(incoming == signal);
+        other.peer.handle_signal(incoming).await.unwrap()
+    }
+    async fn progress(&mut self, event: PeerEvent, (code, other): (&str, &mut Self)) {
+        match event {
+            PeerEvent::ChannelOpen(label) => self.is_open |= self.channels.open(&label),
+            PeerEvent::LocalSignal { signal } => {
+                assert_eq!(signal["type"], "ice_candidate");
+                assert!(self.relay(other, (code, signal)).await.is_none());
+                self.has_ice = true;
+            }
+            PeerEvent::ConnectionState { .. } => {}
+            _ => panic!("unexpected event during negotiation"),
+        }
+    }
+    async fn packet(&mut self) -> PeerEvent {
+        loop {
+            match self.events.recv().await.unwrap() {
+                PeerEvent::ConnectionState { .. } | PeerEvent::LocalSignal { .. } => continue,
+                event => return event,
+            }
+        }
+    }
+}
+
+async fn exchange(host: &mut Endpoint, viewer: &mut Endpoint) {
+    use crate::protocol::{Transfer, CHUNK, MAX_FILE};
+    host.peer.send_screen(&[1, 2, 3]).await.unwrap();
+    assert!(matches!(viewer.packet().await, PeerEvent::ScreenData{data} if data==[1,2,3]));
+    host.peer.send_audio(&[0xff, 0x9f, 0x80]).await.unwrap();
+    assert!(matches!(viewer.packet().await,PeerEvent::AudioData{data} if data==[0xff,0x9f,0x80]));
+    let invalid = std::io::Cursor::new(vec![0; MAX_FILE + 1]);
+    assert!(crate::session::read_selection(invalid).is_err());
+    viewer.peer.send_control("synthetic").await.unwrap();
+    assert!(matches!(host.packet().await,PeerEvent::ControlMessage{data} if data=="synthetic"));
+    let bytes = vec![42u8; MAX_FILE];
+    let send = async {
+        viewer
+            .peer
+            .send_file_data(&(MAX_FILE as u64).to_le_bytes())
+            .await
+            .unwrap();
+        for chunk in bytes.chunks(CHUNK) {
+            viewer.peer.send_file_data(chunk).await.unwrap();
+        }
+    };
+    let receive = async {
+        let mut file = Transfer::default();
+        loop {
+            let PeerEvent::FileMessage { data } = host.packet().await else {
+                panic!("file interrupted")
+            };
+            if let Some(received) = file.receive(&data).unwrap() {
+                assert!(received == bytes);
+                break;
+            }
+        }
+    };
+    tokio::join!(send, receive);
 }
 
 #[test]
@@ -255,4 +468,30 @@ fn windows_release_uses_locked_manifest_executable() {
     assert_eq!(script.matches(&binary).count(), 2);
     assert_eq!(script.matches("cargo build --locked").count(), 2);
     assert!(installer.contains(&binary));
+    assert!(installer.contains("Target=\"[#exe]\""));
+}
+
+#[test]
+fn reported_dependency_floors() {
+    let lock = include_str!("../Cargo.lock");
+    for (name, floor) in [
+        ("openh264-sys2", [0, 8, 0]),
+        ("openssl", [0, 10, 79]),
+        ("rustls-webpki", [0, 103, 13]),
+    ] {
+        let header = format!("name = \"{name}\"\nversion = \"");
+        let version = lock.replace("\r\n", "\n");
+        let found = version
+            .split_once(&header)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let numbers: Vec<u32> = found.split('.').map(|n| n.parse().unwrap()).collect();
+        assert!(
+            numbers.as_slice() >= floor.as_slice(),
+            "{name} below minimum"
+        );
+    }
 }

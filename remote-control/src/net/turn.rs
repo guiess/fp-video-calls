@@ -5,6 +5,7 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 const MAX_BODY: usize = 8192;
 const MAX_FIELD: usize = 512;
 const MAX_URLS: usize = 8;
+const UNSUPPORTED: &str = "TURN requires a plain UDP relay";
 
 fn field(value: &Value) -> Result<String, &'static str> {
     value
@@ -40,15 +41,21 @@ pub fn parse_turn(value: &Value) -> Result<RTCIceServer, &'static str> {
         .as_array()
         .filter(|a| (1..=MAX_URLS).contains(&a.len()))
         .ok_or("Invalid TURN list")?;
+    // webrtc-ice 0.12 only implements SchemeType::Turn with ProtoType::Udp.
+    let mut urls = urls.iter().map(turn_url).collect::<Result<Vec<_>, _>>()?;
+    urls.retain(|url| url.starts_with("turn:") && !url.ends_with("?transport=tcp"));
+    if urls.is_empty() {
+        return Err(UNSUPPORTED);
+    }
     Ok(RTCIceServer {
-        urls: urls.iter().map(turn_url).collect::<Result<_, _>>()?,
+        urls,
         username: field(&value["username"])?,
         credential: field(&value["credential"])?,
         ..Default::default()
     })
 }
 
-async fn fetch(server: &str) -> Option<RTCIceServer> {
+async fn fetch(server: &str) -> Option<Value> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
@@ -67,19 +74,19 @@ async fn fetch(server: &str) -> Option<RTCIceServer> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse_turn(&serde_json::from_slice(&bytes).ok()?).ok()
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Preserve direct connectivity if the server cannot issue relay credentials.
-pub async fn servers(server: &str) -> Vec<RTCIceServer> {
+pub async fn servers(server: &str) -> Result<Vec<RTCIceServer>, &'static str> {
     let mut servers = vec![RTCIceServer {
         urls: vec!["stun:stun.l.google.com:19302".into()],
         ..Default::default()
     }];
-    if let Some(turn) = fetch(server).await {
-        servers.push(turn);
-    } else {
-        tracing::warn!("TURN unavailable; using STUN only");
+    match fetch(server).await.as_ref().map(parse_turn) {
+        Some(Ok(turn)) => servers.push(turn),
+        Some(Err(UNSUPPORTED)) => return Err(UNSUPPORTED),
+        _ => tracing::warn!("TURN unavailable; using STUN only"),
     }
-    servers
+    Ok(servers)
 }

@@ -8,7 +8,7 @@ use crate::{
         signaling::{Event, Pairing, Result, Signaling},
         turn,
     },
-    protocol::{ControlMessage, Permission, Transfer, CHUNK, MAX_FILE},
+    protocol::{ControlMessage, Frames, Permission, Transfer, CHUNK, MAX_FILE},
 };
 use serde_json::{json, Value};
 use std::{io::Read, time::Duration};
@@ -22,7 +22,86 @@ const HEARTBEAT_LIMIT: Duration = Duration::from_secs(30);
 const PAIR_LIMIT: Duration = Duration::from_secs(370);
 const SEND_LIMIT: Duration = Duration::from_secs(5);
 const CHANNEL_CAPACITY: usize = 64;
-const FPS: u32 = 15;
+const DISPLAY_FRAMES: usize = 2;
+
+async fn wait_for_stop(mut pressed: impl FnMut() -> bool) {
+    const CHORD_INTERVAL: Duration = Duration::from_millis(50);
+    while !pressed() {
+        tokio::time::sleep(CHORD_INTERVAL).await;
+    }
+}
+
+fn stop_chord() -> bool {
+    #[cfg(windows)]
+    {
+        use winapi::um::winuser::{GetAsyncKeyState, VK_CONTROL, VK_F10, VK_MENU};
+        // Only check the emergency chord while hosting, even if the UI is minimized.
+        [VK_F10, VK_CONTROL, VK_MENU]
+            .into_iter()
+            .all(|key| unsafe { GetAsyncKeyState(key) < 0 })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[tokio::test]
+async fn emergency_stop_does_not_depend_on_window_repaints() {
+    let mut polls = 0;
+    wait_for_stop(|| {
+        polls += 1;
+        polls == 2
+    })
+    .await;
+    assert_eq!(polls, 2);
+}
+
+#[test]
+fn pending_file_stays_bound_to_first_approval_and_revoke_is_confirmed() {
+    let mut media = Media::default();
+    let (tx, mut rx) = mpsc::channel(4);
+    let send = |media: &mut Media, value| {
+        for data in [1u64.to_le_bytes().to_vec(), vec![value]] {
+            media
+                .handle(PeerEvent::FileMessage { data }, &tx, true)
+                .unwrap();
+        }
+    };
+    send(&mut media, 1);
+    send(&mut media, 2);
+    assert!(matches!(rx.try_recv(),Ok(Update::File(data)) if data==[1]));
+    assert!(rx.try_recv().is_err());
+    media.file_pending = false;
+    send(&mut media, 3);
+    assert!(matches!(rx.try_recv(),Ok(Update::File(data)) if data==[3]));
+    assert!(media.permission.request());
+    assert!(media.permission.grant());
+    media.confirm_control(false, &tx).unwrap();
+    assert!(!media.permission.is_granted());
+    assert!(matches!(rx.try_recv(), Ok(Update::Granted(false))));
+}
+
+#[tokio::test]
+async fn file_deadline_is_per_progress_not_total_and_can_be_cancelled() {
+    let data = vec![0; CHUNK * 4];
+    let limit = Duration::from_millis(150);
+    let start = Instant::now();
+    send_chunks(&data, limit, |_| async {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() > limit);
+    let stalled = |_| std::future::pending::<Result<()>>();
+    assert!(send_chunks(&data, Duration::from_millis(5), stalled)
+        .await
+        .is_err());
+    assert!(
+        timeout(Duration::from_millis(5), send_chunks(&data, limit, stalled))
+            .await
+            .is_err()
+    );
+}
 
 pub enum Update {
     Registered(String),
@@ -31,8 +110,8 @@ pub enum Update {
     Joined(String),
     ControlRequested,
     Granted(bool),
-    Frame(Vec<u8>),
     File(Vec<u8>),
+    Sent,
     Error(&'static str),
 }
 
@@ -40,7 +119,9 @@ pub enum Update {
 pub struct Session {
     pub commands: mpsc::Sender<AppCommand>,
     pub events: mpsc::Receiver<Update>,
-    _cancel: oneshot::Sender<()>,
+    pub screen: mpsc::Receiver<Vec<u8>>,
+    cancel: Option<oneshot::Sender<()>>,
+    stopped: std::sync::mpsc::Receiver<()>,
 }
 
 struct Attempt {
@@ -48,18 +129,32 @@ struct Attempt {
     code: Option<String>,
     commands: mpsc::Receiver<AppCommand>,
     ui: mpsc::Sender<Update>,
+    screen: mpsc::Sender<Vec<u8>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.events.close();
+        self.screen.close();
+        self.cancel.take();
+        // Do not let process exit race the injection guard's release on the worker.
+        let _ = self.stopped.recv_timeout(Duration::from_secs(1));
+    }
 }
 
 impl Session {
     pub fn start(server: String, code: Option<String>) -> Self {
         let (commands, receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let (ui, events) = mpsc::channel(CHANNEL_CAPACITY);
-        let (_cancel, cancel) = oneshot::channel();
+        let (stop, cancel) = oneshot::channel();
+        let (finished, stopped) = std::sync::mpsc::sync_channel(1);
+        let (display, screen) = mpsc::channel(DISPLAY_FRAMES);
         let attempt = Attempt {
             server,
             code,
             commands: receiver,
             ui: ui.clone(),
+            screen: display,
         };
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -70,30 +165,43 @@ impl Session {
                 return;
             };
             runtime.block_on(async {
-                let error = attempt.run(cancel).await.err().unwrap_or("Session ended");
+                let error = attempt
+                    .run(cancel, finished)
+                    .await
+                    .err()
+                    .unwrap_or("Session ended");
                 let _ = ui.send(Update::Error(error)).await;
             });
         });
         Self {
             commands,
             events,
-            _cancel,
+            screen,
+            cancel: Some(stop),
+            stopped,
         }
     }
 }
 
 impl Attempt {
-    async fn run(mut self, mut cancel: oneshot::Receiver<()>) -> Result<()> {
+    async fn run(
+        mut self,
+        mut cancel: oneshot::Receiver<()>,
+        finished: std::sync::mpsc::SyncSender<()>,
+    ) -> Result<()> {
         let mut socket = tokio::select! {
             _ = &mut cancel => return Ok(()),
             connected = timeout(CONNECT, Signaling::connect(&self.server)) =>
                 connected.map_err(|_| "Connection timed out")??,
         };
+        let is_host = self.code.is_none();
         let result = tokio::select! {
             biased;
             _ = cancel => Ok(()),
+            _ = wait_for_stop(stop_chord), if is_host => Err("Sharing stopped locally"),
             result = self.pair_and_stream(&mut socket) => result,
         };
+        let _ = finished.send(());
         let _ = timeout(SEND_LIMIT, socket.close()).await;
         result
     }
@@ -104,7 +212,7 @@ impl Attempt {
             .await
             .map_err(|_| "Pairing expired")??;
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let servers = turn::servers(&self.server).await;
+        let servers = turn::servers(&self.server).await?;
         let peer = PeerManager::new(servers, tx, is_host)
             .await
             .map_err(|_| "WebRTC unavailable")?;
@@ -119,6 +227,7 @@ impl Attempt {
                 Channels {
                     commands: &mut self.commands,
                     ui: &self.ui,
+                    screen: &self.screen,
                     peer: rx,
                     user,
                 },
@@ -185,6 +294,7 @@ impl Attempt {
 struct Channels<'a> {
     commands: &'a mut mpsc::Receiver<AppCommand>,
     ui: &'a mpsc::Sender<Update>,
+    screen: &'a mpsc::Sender<Vec<u8>>,
     peer: mpsc::Receiver<PeerEvent>,
     user: String,
 }
@@ -201,8 +311,9 @@ struct Media {
     input: Option<InputInjector>,
     player: Option<AudioPlayer>,
     transfer: Transfer,
+    file_pending: bool,
+    frames: Frames,
     is_ready: bool,
-    capture: Option<oneshot::Sender<()>>,
     audio: Option<oneshot::Sender<()>>,
 }
 
@@ -212,7 +323,12 @@ impl Link<'_> {
             let offer = self.peer.create_offer().await.map_err(|_| "Offer failed")?;
             self.signal(socket, offer).await?;
         }
-        let (frames, mut frame_rx) = mpsc::channel(2);
+        let (frames, frame_rx) = mpsc::channel(DISPLAY_FRAMES);
+        let mut capture = Some(frames);
+        let (files, incoming) = mpsc::channel(1);
+        let transfers = self.transfers(incoming, channels.ui);
+        let screenshots = self.screens(frame_rx);
+        tokio::pin!(transfers, screenshots);
         let (audio, mut audio_rx) = mpsc::channel(8);
         let mut media = Media::default();
         let mut deadline = Instant::now() + HEARTBEAT_LIMIT;
@@ -227,17 +343,27 @@ impl Link<'_> {
                     Event::Signal(signal) => timeout(SEND_LIMIT, self.receive(socket, signal)).await.map_err(|_| "Handshake stalled")??,
                     _ => return Err("Session ended"),
                 },
-                Some(command) = channels.commands.recv() => timeout(SEND_LIMIT, self.command(&mut media, command)).await.map_err(|_| "Command stalled")??,
+                result=&mut transfers => return result,
+                result=&mut screenshots, if self.is_host => return result,
+                Some(command) = channels.commands.recv() => match command {
+                    AppCommand::SendFile(data) if !self.is_host => files.try_send(data).map_err(|_|"Transfer unavailable")?,
+                    AppCommand::FileHandled if self.is_host => media.file_pending=false,
+                    AppCommand::GrantControl{granted} if self.is_host => {
+                        media.confirm_control(granted,channels.ui)?;
+                        timeout(SEND_LIMIT,self.permission(granted)).await.map_err(|_|"Control stalled")??;
+                    }
+                    _ => timeout(SEND_LIMIT, self.command(&mut media, command)).await.map_err(|_| "Command stalled")??,
+                },
                 Some(event) = channels.peer.recv() => match event {
                     PeerEvent::ChannelClosed => return Err("Peer channel closed"),
                     PeerEvent::ChannelOpen(label) if readiness.open(&label) => {
-                        media.start(self.is_host, frames.clone(), audio.clone());
+                        media.start(self.is_host, capture.take().ok_or("Capture already running")?, audio.clone());
                         channels.ui.try_send(Update::Joined(channels.user.clone())).map_err(|_| "Display unavailable")?;
                     }
                     PeerEvent::LocalSignal { signal } => timeout(SEND_LIMIT, self.signal(socket, signal)).await.map_err(|_| "Signaling stalled")??,
+                    PeerEvent::ScreenData {data} if !self.is_host => media.frames.deliver(&data,channels.screen)?,
                     _ => media.handle(event, channels.ui, self.is_host)?,
                 },
-                Some(frame) = frame_rx.recv() => timeout(SEND_LIMIT, self.screen(frame)).await.map_err(|_| "Screen stalled")??,
                 Some(chunk) = audio_rx.recv() => timeout(SEND_LIMIT, self.peer.send_audio(&chunk.data)).await
                     .map_err(|_| "Audio stalled")?.map_err(|_| "Audio failed")?,
             }
@@ -262,20 +388,20 @@ impl Link<'_> {
         Ok(())
     }
 
+    async fn permission(&self, granted: bool) -> Result<()> {
+        let kind = if granted {
+            "control_grant"
+        } else {
+            "control_deny"
+        };
+        self.peer
+            .send_control(&json!({"type":kind}).to_string())
+            .await
+            .map_err(|_| "Permission delivery failed")
+    }
+
     async fn command(&self, media: &mut Media, command: AppCommand) -> Result<()> {
         match command {
-            AppCommand::GrantControl { granted } if self.is_host => {
-                media.decide(granted)?;
-                let kind = if granted {
-                    "control_grant"
-                } else {
-                    "control_deny"
-                };
-                self.peer
-                    .send_control(&json!({"type":kind}).to_string())
-                    .await
-                    .map_err(|_| "Permission delivery failed")?;
-            }
             AppCommand::SetAudioMuted { muted } => {
                 if let Some(player) = &mut media.player {
                     player.set_muted(muted);
@@ -286,32 +412,36 @@ impl Link<'_> {
                 .send_control(&message)
                 .await
                 .map_err(|_| "Control delivery failed")?,
-            AppCommand::SendFile { path } if !self.is_host => self.send_file(path).await?,
             _ => return Err("Invalid session action"),
         }
         Ok(())
     }
 
-    async fn send_file(&self, path: String) -> Result<()> {
-        let mut data = Vec::new();
-        let file = std::fs::File::open(path).map_err(|_| "Cannot open file")?;
-        file.take(MAX_FILE as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| "Cannot read file")?;
-        if !(1..=MAX_FILE).contains(&data.len()) {
-            return Err("Select a nonempty file up to 4 MiB");
-        }
-        self.peer
-            .send_file_data(&(data.len() as u64).to_le_bytes())
-            .await
-            .map_err(|_| "File header failed")?;
-        for chunk in data.chunks(CHUNK) {
-            self.peer
-                .send_file_data(chunk)
-                .await
-                .map_err(|_| "File transfer failed")?;
+    async fn transfers(
+        &self,
+        mut files: mpsc::Receiver<Vec<u8>>,
+        ui: &mpsc::Sender<Update>,
+    ) -> Result<()> {
+        while let Some(data) = files.recv().await {
+            send_chunks(&data, SEND_LIMIT, |packet| async move {
+                self.peer
+                    .send_file_data(&packet)
+                    .await
+                    .map_err(|_| "File transfer failed")
+            })
+            .await?;
+            ui.send(Update::Sent).await.map_err(|_| "Session closed")?;
         }
         Ok(())
+    }
+
+    async fn screens(&self, mut frames: mpsc::Receiver<CapturedFrame>) -> Result<()> {
+        while let Some(frame) = frames.recv().await {
+            timeout(SEND_LIMIT, self.screen(frame))
+                .await
+                .map_err(|_| "Screen stalled")??;
+        }
+        Err("Screen capture failed")
     }
 
     async fn screen(&self, frame: CapturedFrame) -> Result<()> {
@@ -334,6 +464,33 @@ impl Link<'_> {
     }
 }
 
+/// Validate before sending any file header. Local errors never abort an established session.
+pub fn read_selection(file: impl Read) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.take(MAX_FILE as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "Cannot read file")?;
+    if !(1..=MAX_FILE).contains(&data.len()) {
+        return Err("Select a nonempty file up to 4 MiB");
+    }
+    Ok(data)
+}
+
+async fn send_chunks<F: std::future::Future<Output = Result<()>>>(
+    data: &[u8],
+    limit: Duration,
+    mut send: impl FnMut(Vec<u8>) -> F,
+) -> Result<()> {
+    let header = (data.len() as u64).to_le_bytes();
+    for chunk in std::iter::once(header.as_slice()).chain(data.chunks(CHUNK)) {
+        timeout(limit, send(chunk.to_vec()))
+            .await
+            .map_err(|_| "File transfer stalled")??;
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
 impl Media {
     fn start(
         &mut self,
@@ -346,12 +503,16 @@ impl Media {
             self.player = AudioPlayer::new();
             return;
         }
-        let (stop, stopped) = oneshot::channel();
-        self.capture = Some(stop);
-        capture::start_capture_loop(frames, stopped, FPS, 0);
+        capture::start_capture_loop(frames);
         let (stop, stopped) = oneshot::channel();
         self.audio = Some(stop);
         codec::start_audio_capture(audio, stopped);
+    }
+
+    fn confirm_control(&mut self, grant: bool, ui: &mpsc::Sender<Update>) -> Result<()> {
+        self.decide(grant)?;
+        ui.try_send(Update::Granted(grant))
+            .map_err(|_| "Control state unavailable")
     }
 
     fn decide(&mut self, grant: bool) -> Result<()> {
@@ -376,10 +537,14 @@ impl Media {
             PeerEvent::ControlMessage { data } if self.is_ready => {
                 self.control(ControlMessage::parse(&data)?, is_host)?
             }
-            PeerEvent::ScreenData { data } if !is_host => Some(Update::Frame(data)),
-            PeerEvent::FileMessage { data } if is_host => {
-                self.transfer.receive(&data)?.map(Update::File)
-            }
+            PeerEvent::FileMessage { data } if is_host => self
+                .transfer
+                .receive(&data)?
+                .filter(|_| !self.file_pending)
+                .map(|bytes| {
+                    self.file_pending = true;
+                    Update::File(bytes)
+                }),
             PeerEvent::AudioData { data } if !is_host => {
                 if let Some(player) = &self.player {
                     player.play(&data);

@@ -91,6 +91,11 @@ pub fn render(ui: &mut egui::Ui, state: &HostState, l: Lang) -> HostAction {
                 control_granted,
             } => {
                 ui.label(
+                    RichText::new(T::sharing_now(l))
+                        .strong()
+                        .color(egui::Color32::LIGHT_RED),
+                );
+                ui.label(
                     RichText::new(T::viewer_connected(l))
                         .size(16.0)
                         .color(egui::Color32::from_rgb(34, 197, 94)),

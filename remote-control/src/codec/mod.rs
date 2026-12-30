@@ -7,15 +7,32 @@ pub struct AudioChunk {
     pub data: Vec<u8>,
 }
 
+#[test]
+fn g711_reference_levels_and_silence() {
+    for (pcm, code, decoded) in [
+        (0, 0xff, 0),
+        (8192, 0x9f, 8316),
+        (16384, 0x8f, 16764),
+        (32767, 0x80, 32124),
+        (-32768, 0x00, -32124),
+        (-8192, 0x1f, -8316),
+    ] {
+        assert_eq!(f32_to_ulaw(pcm as f32 / 32768.0), code);
+        assert_eq!(ulaw_to_f32(code) * 32768.0, decoded as f32);
+    }
+    assert_eq!(ulaw_to_f32(0x7f), 0.0);
+}
+
+const ULAW_BIAS: i32 = 132;
+const ULAW_CLIP: i32 = 32635;
+const PCM_SCALE: f32 = 32768.0;
+
 /// Linear PCM f32 sample → μ-law compressed byte (ITU G.711).
 fn f32_to_ulaw(sample: f32) -> u8 {
-    let s = (sample * 32768.0).clamp(-32768.0, 32767.0) as i16;
+    let s = (sample.clamp(-1.0, 1.0) * PCM_SCALE) as i32;
     let sign = if s < 0 { 0x80u8 } else { 0u8 };
-    let mut magnitude = if s < 0 { -(s as i32) } else { s as i32 };
-    magnitude = magnitude.min(0x1FFF);
-    magnitude += 0x84;
-    let exponent = ((magnitude as u32).leading_zeros() as i32 - 17).clamp(0, 7);
-    let exp = 7 - exponent as u8;
+    let magnitude = s.abs().min(ULAW_CLIP) + ULAW_BIAS;
+    let exp = (magnitude.ilog2() - 7) as u8;
     let mantissa = ((magnitude >> (exp + 3)) & 0x0F) as u8;
     !(sign | (exp << 4) | mantissa)
 }
@@ -102,8 +119,8 @@ fn ulaw_to_f32(byte: u8) -> f32 {
     let sign = if val & 0x80 != 0 { -1.0f32 } else { 1.0 };
     let exponent = ((val >> 4) & 0x07) as i32;
     let mantissa = (val & 0x0F) as i32;
-    let magnitude = ((mantissa << (exponent + 3)) + (1 << (exponent + 3)) - 0x84) as f32;
-    sign * magnitude / 32768.0
+    let magnitude = (((mantissa << 3) + ULAW_BIAS) << exponent) - ULAW_BIAS;
+    sign * magnitude as f32 / PCM_SCALE
 }
 
 /// Audio player — receives μ-law chunks and plays them via the default output device.

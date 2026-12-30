@@ -25,6 +25,12 @@ impl Default for Lang {
 pub struct T;
 
 impl T {
+    pub fn sharing_now(l: Lang) -> &'static str {
+        match l {
+            Lang::Ru => "Показ экрана и системный звук • Остановить: Ctrl+Alt+F10",
+            Lang::En => "Sharing screen and system audio • Stop: Ctrl+Alt+F10",
+        }
+    }
     pub fn compare(l: Lang) -> &'static str {
         match l {
             Lang::Ru => "Сверьте номер запроса по доверенному каналу:",
