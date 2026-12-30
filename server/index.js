@@ -20,6 +20,7 @@ import { isPlainObject } from "./telemetry-validation.js";
 import { registerTelemetryHandlers } from "./telemetry-relay.js";
 import { parseTurnRequestQuery, resolveTurnTtlSeconds } from "./turn-config.js";
 import { issueTurnCredentials } from "./turn-credentials.js";
+import { createRemoteControl } from "./remote-control.js";
 
 function logProcessFailure(kind, failure) {
   const details = failure instanceof Error ? (failure.stack || failure.message) : String(failure);
@@ -307,7 +308,9 @@ app.get("/room/:roomId/meta", (req, res) => {
   });
 });
 
+const registerRemoteControl = createRemoteControl();
 io.on("connection", (socket) => {
+  registerRemoteControl(socket);
   registerTelemetryHandlers(io, socket, { rooms, roomChannel });
   socket.use(([eventName, payload], next) => {
     if (!OBJECT_PAYLOAD_EVENTS.has(eventName) || isPlainObject(payload)) return next();
