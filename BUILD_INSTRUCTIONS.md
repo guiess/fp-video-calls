@@ -284,6 +284,10 @@ The last two commands use the installed host target; verify `rustc -vV` reports
 `cargo build --locked --release --target x86_64-pc-windows-msvc` and the matching
 `target\x86_64-pc-windows-msvc\release` output instead.
 
+The Windows SDK resource compiler embeds `remote-control/assets/eclipse.ico`
+in the executable. The window and WiX installed-app entry use the same icon;
+shortcuts inherit it from the executable. No separate icon file is needed at runtime.
+
 Clipboard tests use synthetic adapters and local two-peer WebRTC transport:
 they do not read/write the desktop clipboard, inject OS input or start capture.
 

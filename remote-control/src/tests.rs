@@ -561,6 +561,15 @@ fn reported_dependency_floors() {
     }
 }
 #[test]
+fn window_icon_decodes_largest_frame_with_transparent_corners() {
+    let icon = crate::app_icon();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    let alpha = |x, y| icon.rgba[((y * icon.width + x) * 4 + 3) as usize];
+    assert_eq!(alpha(0, 0), 0);
+    assert_eq!(alpha(128, 128), 255);
+}
+
+#[test]
 fn clipboard_shortcut_events_never_duplicate_regular_remote_input() {
     use crate::ui::remote_input::RemoteInput;
     let mut input = RemoteInput::default();

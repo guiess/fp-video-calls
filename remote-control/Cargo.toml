@@ -53,3 +53,6 @@ openh264 = "0.8"            # H.264 encode/decode for screen streaming
 opt-level = "s"
 lto = true
 strip = true
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

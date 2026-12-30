@@ -20,6 +20,8 @@
             DowngradeErrorMessage="A newer version is already installed." />
 
         <MediaTemplate EmbedCab="yes" />
+        <Icon Id="Eclipse.ico" SourceFile="$(sys.SOURCEFILEDIR)..\assets\eclipse.ico" />
+        <Property Id="ARPPRODUCTICON" Value="Eclipse.ico" />
 
         <Feature Id="MainFeature" Title="FP Remote Control" Level="1">
             <ComponentGroupRef Id="ProductComponents" />
