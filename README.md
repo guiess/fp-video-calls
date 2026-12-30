@@ -193,6 +193,10 @@ Warnings document risk; they do not remediate runtime defects. See
 
 ## Build, test, and deployment
 
+The [Windows remote-control client](BUILD_INSTRUCTIONS.md#windows-remote-control)
+uses one-time pairing with separate host approval for viewing and input. Use
+matching protocol-v2 builds of both desktops and the signaling server.
+
 Follow [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md). Common developer
 commands are:
 

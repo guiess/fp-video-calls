@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 
 from ready_server import (
-    APPLICATION_BASELINE, LIMITS, PROFILES, ROLLBACK_BASELINE,
+    LIMITS, PROFILES, ROLLBACK_BASELINE, application_baseline,
     ReadyValidationError, require, root_files, sha256, validate_path, validate_zip,
 )
 
@@ -109,11 +109,11 @@ def source_payload(options):
             "Expected immutable full Git commit")
     resolved = git(["rev-parse", options.commit + "^{commit}"], options).decode().strip()
     require(resolved == options.commit, "Git commit did not resolve exactly")
-    baseline = APPLICATION_BASELINE if options.profile == "forward" else ROLLBACK_BASELINE
-    require(options.profile != "rollback" or options.commit == baseline,
+    require(options.profile != "rollback" or options.commit == ROLLBACK_BASELINE,
             "Original rollback must use the reviewed original commit")
     files = {}
     for name in root_files(options.profile):
+        baseline = application_baseline(options.profile, name)
         blob = git(["show", f"{options.commit}:server/{name}"], options)
         expected = git(["show", f"{baseline}:server/{name}"], options)
         require(blob == expected, f"Application payload changed since review: {name}")
@@ -288,7 +288,7 @@ def produce(options):
     receipt = {**native, "schema": 1, "profile": options.profile,
                "sourceCommit": options.commit,
                "sourceTree": git(["rev-parse", options.commit + "^{tree}"], options).decode().strip(),
-               "applicationBaseline": APPLICATION_BASELINE if options.profile == "forward" else ROLLBACK_BASELINE,
+               "applicationBaseline": application_baseline(options.profile),
                "zipSha256": sha256(destination.read_bytes()), "entries": entries,
                "productionGraph": graph, "generatedLinksExcluded": excluded,
                "producerNodeSha256": sha256(node.read_bytes()),

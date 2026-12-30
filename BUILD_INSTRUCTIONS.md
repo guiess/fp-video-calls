@@ -140,7 +140,16 @@ files and licenses are retained. Only npm-generated contained `.bin` symlinks ar
 excluded and inventoried; their published targets remain. Other links fail
 closed rather than relying on unproven Azure ZIP link behavior. `[CUSTOM]`
 
-The separate validator accepts only explicit forward/original-rollback profiles.
+For **remote control**, use `--profile rc-forward` on **both** commands above,
+with the full final candidate SHA and a new `rc-forward.zip` and matching
+`.receipt.json`. Retain Git history including `bb0a6d86effd3aa8a209c84173a8f39cc350b38b`
+(the two RC runtime files) and `aa201067df114b2f84d5b99aeee9d02fce4f06ff`
+(every other forward file). The former is a candidate pin, not release approval.
+Any runtime edit requires a new explicit pin and verification, not an override.
+Historical `forward` and `rollback` do not include RC. Never use the repository's
+historical `server-deploy.zip` or a desktop development restore as the payload.
+
+The separate validator accepts only explicit `forward`, `rc-forward` and `rollback` profiles.
 The existing JavaScript source-only validator still rejects `node_modules`.
 Validation measures the full actual ZIP stream through DEFLATE EOS and CRC,
 not declared sizes alone; local/central header contradictions are rejected before
@@ -174,6 +183,36 @@ npm start
 The process can run with Firebase/Blob/TURN integrations unavailable, but the
 affected features will be absent or return explicit configuration failures.
 Never insert real secrets into commands, screenshots, logs, or committed files.
+
+## Windows remote control
+
+Use the Rust MSVC toolchain and Visual Studio C++ build tools with a Windows SDK.
+From an x64 Native Tools prompt, with Node 24 and the server development restore
+above available for the loopback interoperability test:
+
+```cmd
+cd remote-control
+cargo test --locked -- --include-ignored
+cargo build --locked --release
+cargo run --locked
+```
+
+For local UAT, start the **candidate** server separately (`cd server`, set
+`HOST=127.0.0.1`, then `npm start`). In **both** desktop windows replace the
+Azure default with `http://127.0.0.1:3000` before sharing or connecting.
+Non-loopback servers require a trusted HTTPS origin. No Firebase account is
+required; UUID labels do not authenticate identity. Use non-sensitive test data.
+
+1. Share the nine-digit code privately. Compare the eight-character request ID
+   over a trusted channel. Deny once and verify no screen or audio starts.
+2. Generate a new code. Approve only the expected viewer for screen and system
+   audio. Test input denial, separate approval, revoke and stop. Reconnects must
+   start fresh. Test file receipt only with harmless data: up to 4 MiB, explicit
+   local save to a new path while control is off. No automatic clipboard writes.
+3. Both peers must be built from this candidate. Older v1.1.0 binaries lack
+   protocol-v2 consent and are intentionally incompatible. Check the source SHA,
+   not just the Cargo version. `/api/turn` returns `urls`, `username` and
+   `credential`; STUN-only fallback does **not** verify relay reachability.
 
 ## Android
 
